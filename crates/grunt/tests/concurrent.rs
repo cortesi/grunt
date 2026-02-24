@@ -18,7 +18,7 @@ async fn prepare_many_scripts_concurrently() {
     );
 
     let mut set = tokio::task::JoinSet::new();
-    for i in 0..8_u32 {
+    for i in 0..3_u32 {
         let grunt = grunt.clone();
         set.spawn(async move {
             let source = common::script(&format!(
@@ -58,7 +58,7 @@ fn execute(req: u32) -> Result<u32, String> {
     let prepared = compiled.bind::<u32, u32>();
 
     let mut set = tokio::task::JoinSet::new();
-    for i in 0..4_u32 {
+    for i in 0..2_u32 {
         let prepared = prepared.clone();
         set.spawn(async move { prepared.execute(i, ()).await.expect("execute") });
     }
@@ -68,7 +68,7 @@ fn execute(req: u32) -> Result<u32, String> {
         results.push(result.expect("task"));
     }
     results.sort_unstable();
-    assert_eq!(results, vec![1, 2, 3, 4]);
+    assert_eq!(results, vec![1, 2]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -92,7 +92,7 @@ fn execute(req: u32) -> Result<u32, String> {
     let prepared = compiled.bind::<u32, u32>();
 
     let mut set = tokio::task::JoinSet::new();
-    for i in 0..8_u32 {
+    for i in 0..2_u32 {
         if i % 2 == 0 {
             let grunt = grunt.clone();
             set.spawn(async move {

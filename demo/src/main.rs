@@ -14,6 +14,9 @@ use grunt::{Grunt, GruntConfig, GruntError, WasiPolicy};
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Grunt demo CLI")]
 struct Cli {
+    /// Root directory for demo state and caches.
+    #[arg(long, default_value = "./demo_data")]
+    root_dir: PathBuf,
     /// Skip warmup compile in `Grunt::new`.
     #[arg(long)]
     no_warmup: bool,
@@ -56,7 +59,7 @@ async fn main() -> ExitCode {
 
 async fn run_cli() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let config = demo_config(cli.no_warmup);
+    let config = demo_config(cli.root_dir, cli.no_warmup);
 
     match cli.command {
         Commands::Run { script_file } => run_script(&config, &script_file).await,
@@ -69,12 +72,8 @@ async fn run_cli() -> Result<ExitCode> {
     }
 }
 
-fn demo_config(skip_warmup: bool) -> GruntConfig<()> {
-    let mut config = GruntConfig::new(
-        PathBuf::from("./demo_data"),
-        TemplateSpec::default(),
-        Box::new(()),
-    );
+fn demo_config(root_dir: PathBuf, skip_warmup: bool) -> GruntConfig<()> {
+    let mut config = GruntConfig::new(root_dir, TemplateSpec::default(), Box::new(()));
     config.max_concurrent_builds = 2;
     config.execution_timeout = Duration::from_secs(5);
     config.skip_warmup = skip_warmup;
