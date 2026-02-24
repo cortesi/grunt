@@ -54,14 +54,18 @@ and execute the result inside a resource-limited sandbox.
   bytes, metadata).
 - **Workspace copy pool**: reusable per-job workspace copies keyed by `template-revision`.
 - **template-revision**: a hash of all inputs that determine whether a workspace copy is still
-  valid (template manifests, lockfile, toolchain, compile-policy, Grunt version). Computed once at
-  startup and treated as immutable for the process lifetime.
+  valid (template manifests and generated wrapper sources, lockfile, resolved dependency
+  fingerprints including path-dependency content digests, toolchain, compile-policy, Grunt
+  version). Computed once at startup and treated as immutable for the process lifetime.
+  For path dependencies, Grunt fingerprints canonicalized file contents at startup; changes are
+  observed only after process restart.
 - **TemplateSpec**: integrator-supplied configuration that defines the curated dependency set,
-  WIT interface, and compile policy for the managed workspace. Trusted input; scripts cannot
+  helper source, and compile policy for the managed workspace. Trusted input; scripts cannot
   influence it.
-- **WIT interface**: the WebAssembly Interface Types definition provided by the integrator as part
-  of `TemplateSpec`. Defines shared types (request/response, host API types), host function
-  signatures, and the `execute` export signature. Single source of truth for the host↔guest ABI.
+- **Shared types**: integrator-defined Rust types (structs, enums) shared between host and guest.
+  All must implement `serde::Serialize + serde::DeserializeOwned`. Typically shipped as a path
+  dependency in `TemplateSpec` or inline via `helpers_src`. Single source of truth for the
+  host↔guest type contract.
 
 ## Architecture
 
@@ -83,16 +87,15 @@ Untrusted scripts are never allowed to influence manifest generation or dependen
 
 Integrator-controlled inputs (`TemplateSpec`):
 
-- WIT file/directory: defines all shared types, host function signatures, and the `execute` export
-  signature. Single source of truth for the host↔guest ABI.
-- dependency set (crate, version requirement, source, features) for script-visible crates
-- optional Rust helper source (`helpers.rs`): ergonomic wrappers or utilities available in scripts
-  beyond what `cargo component` generates from the WIT
-- compile policy defaults (by default: `forbid_unsafe`, `panic = abort`, threads disabled)
+- dependency set (crate, version requirement, source, features) for script-visible crates;
+  typically includes a shared types crate and any libraries the prelude exposes
+- optional Rust helper source (`helpers.rs`): host function stubs, ergonomic wrappers (e.g. the
+  `Db` struct), and type re-exports available in scripts
+- compile policy defaults (by default: unsafe forbidden in script source, `panic = abort`,
+  threads disabled)
 
 ```rust
 pub struct TemplateSpec {
-    pub wit_path:       PathBuf,      // WIT file or directory
     pub dependencies:   Vec<Dependency>,
     pub helpers_src:    Option<String>, // optional Rust source compiled into the template
     pub compile_policy: CompilePolicy,
@@ -114,29 +117,33 @@ pub struct CompilePolicy {
 Grunt-controlled template outputs:
 
 - generated `Cargo.toml` and `Cargo.lock` from `TemplateSpec` only
-- generated WIT bindings (via `cargo component`) as `src/bindings.rs`
-- generated `src/lib.rs` wrapper: re-exports WIT bindings and `execute` export glue
+- generated `src/lib.rs` wrapper: re-exports prelude types and `execute` export glue
 - optional `src/helpers.rs` copied from integrator-provided source
 - mutable `src/script.rs` target that receives untrusted script code per `prepare()`
 
 Untrusted script input:
 
 - script body source written to `src/script.rs`
-- no control over dependencies, features, manifest fields, build scripts, WIT, or helpers
+- no control over dependencies, features, manifest fields, or build scripts
 
 Build execution defaults:
 
 - Grunt uses the system-installed Rust toolchain. No toolchain management in-library.
-- On startup, Grunt validates that `rustc`, `cargo`, `cargo-component`, and the `wasm32-wasip2`
-  target are available. Preflight failure returns actionable setup errors from `Grunt::new`.
-- Per-script builds use `cargo component build --target wasm32-wasip2 --locked --frozen --offline`.
+- On startup, Grunt validates that `rustc`, `cargo`, and the `wasm32-wasip1` target are available.
+  Preflight failure returns actionable setup errors from `Grunt::new`.
+- Per-script compilation is two-phase:
+  - `cargo check --target wasm32-wasip1 --locked --frozen --offline --message-format=json`
+  - if check succeeds, run
+    `cargo build --target wasm32-wasip1 --locked --frozen --offline --message-format=json`
 - Dependency resolution happens during template creation, not per script.
 - Template regeneration happens only on process startup/restart.
 
-**ABI:** Each script compiles to a single self-contained WASI component. The component model
-canonical ABI handles all type marshalling between host and guest — no serialization library
-(serde, bincode) is needed in the guest. The `execute` function signature is typed, defined in
-WIT, and called via Wasmtime's typed component API on the host.
+**ABI:** Each script compiles to a self-contained `wasm32-wasip1` Wasm module. Type marshalling
+uses serde with bincode hidden inside `grunt-sdk`; script authors and host implementations never
+handle serialization directly. The `execute` export and all host function imports use a
+bytes-in/bytes-out contract that `grunt-sdk` encodes and decodes transparently on both sides.
+For `_execute(ptr, len)` calls, `grunt-sdk` exports guest-memory allocation helpers (`alloc` and
+`dealloc`) that the host uses to provision request/response buffers.
 
 Prelude policy:
 
@@ -153,8 +160,9 @@ Dependency and compile-time execution policy:
 
 Host API signature hash:
 
-- Grunt derives the host API signature hash from the WIT file content.
-- This hash is part of `template-revision` and participates in cache invalidation.
+- Grunt derives the host API signature hash from `helpers_src` content and resolved dependency
+  fingerprints (including path-dependency content digests).
+- These inputs are part of `template-revision` and participate in cache invalidation.
 
 #### Diagnostic Extraction
 
@@ -201,9 +209,10 @@ Pool layout:
 - immutable template workspace: `root_dir/workspace/template/`
 - pooled copies: `root_dir/workspace/pool/<template-revision>/<slot-id>/`
 
-`template-revision` is a hash of all copy-validity inputs (template manifests, lockfile, toolchain,
-compile-policy inputs that affect source wrapping, and Grunt versioned template logic). It is
-computed at host startup and treated as immutable for the process lifetime.
+`template-revision` is a hash of all copy-validity inputs (template manifests, generated wrapper
+sources, lockfile, resolved dependency fingerprints including path-dependency content digests,
+toolchain, compile-policy inputs that affect source wrapping, and Grunt versioned template logic).
+It is computed at host startup and treated as immutable for the process lifetime.
 
 Acquire algorithm:
 
@@ -235,7 +244,7 @@ Invalidation and cache busting:
 - after invalidation, Grunt writes the new startup marker
 - stale revision directories can also be reclaimed asynchronously via LRU/TTL cleanup
 
-`Grunt::new` fails fast on any startup failure (toolchain missing, disk full, WIT validation
+`Grunt::new` fails fast on any startup failure (toolchain missing, disk full, template validation
 failure). The error includes actionable context. No retries.
 
 ### Vault (Execution Engine)
@@ -264,6 +273,10 @@ Execution outcomes are classified into:
 - timeout (epoch deadline reached)
 - host error (linking failures, serialization failures, etc.)
 
+Because scripts compile with `panic = abort`, guest panics produce a Wasm `unreachable`
+instruction, which Wasmtime surfaces as a trap. All traps are returned as
+`GruntError::Trap(message)` where `message` is Wasmtime's trap description string.
+
 #### WASI Policy
 
 WASI is capability-based and deny-by-default.
@@ -288,13 +301,14 @@ from the serialized response payload.
 Grunt uses two cache layers:
 
 - **Primary Grunt cache**: Wasm artifacts and metadata (plus optional serialized modules).
-- **Secondary Wasmtime cache**: Wasm→native compilation cache, enabled by default.
+- **Secondary Wasmtime cache**: Wasm→native compilation cache (enabled by default through explicit
+  Grunt engine configuration).
 
 The primary cache index is stored in an embedded KV store (e.g. redb) under
 `root_dir/cache/index.redb`.
 
-Wasmtime cache is persisted under `root_dir/cache/wasmtime/` and is enabled by default. This layer
-reduces repeated Wasm→native compilation cost and complements (but does not replace) Grunt's
+By default, Grunt configures the Wasmtime cache directory at `root_dir/cache/wasmtime/`. This
+layer reduces repeated Wasm→native compilation cost and complements (but does not replace) Grunt's
 Rust→Wasm artifact cache.
 
 ##### Cache Key (Invalidation)
@@ -302,13 +316,13 @@ Rust→Wasm artifact cache.
 A cache entry is valid only if all inputs match. The cache key is the combined hash of:
 
 - script source hash (SHA-256 of the source string)
-- `template-revision` (covers: WIT content, dependency graph, compile policy, Grunt version,
-  `grunt-sdk` version, toolchain fingerprint, target triple, compiler/linker flags)
+- `template-revision` (covers: dependency graph, compile policy, Grunt version, `grunt-sdk`
+  version, toolchain fingerprint, target triple, compiler/linker flags, `helpers_src` content)
 
 The `template-revision` subsumes most inputs that would otherwise be individual cache key
-components. It is computed once at startup and remains fixed for the process lifetime. A WIT
-change, dependency update, or toolchain upgrade all produce a new `template-revision` and
-therefore invalidate all cached script artifacts.
+components. It is computed once at startup and remains fixed for the process lifetime. A
+dependency update, `helpers_src` change, or toolchain upgrade all produce a new
+`template-revision` and therefore invalidate all cached script artifacts.
 
 ##### Eviction
 
@@ -317,84 +331,197 @@ Cache policy supports:
 - size limit in bytes
 - LRU eviction
 - optional TTL
-- crash-safe garbage collection (two-phase remove or tombstones)
+
+In-flight safety: a `Script` holds a reference-counted `wasmtime::Module`. Evicting a cache entry
+removes the on-disk artifact but does not affect any `Module` already loaded into memory.
+Concurrent `execute` calls on an evicted script continue safely to completion. No explicit "pin"
+API is needed for MVP.
+
+##### Artifact Layout
+
+Directory structure under `root_dir`:
+
+```text
+root_dir/
+  grunt.lock                    # exclusive process lock (see below)
+  cache/
+    startup-revision            # current template-revision marker
+    index.redb                  # primary artifact cache index (KV: cache-key → metadata)
+    artifacts/<hash-prefix>/    # wasm binaries, keyed by cache-key hash
+    wasmtime/                   # Wasmtime native-compilation cache
+  workspace/
+    template/                   # immutable template workspace
+    pool/
+      <template-revision>/
+        <slot-id>/              # pooled workspace copies (one per concurrent build slot)
+```
+
+##### Crash Consistency
+
+All artifact writes are atomic: bytes are written to a `.tmp` file then renamed into place.
+`redb` handles its own crash consistency for the index. On startup, Grunt scans `artifacts/` for
+leftover `.tmp` files (from a crash mid-write) and removes them before accepting work.
+
+##### Cross-Process Locking
+
+Multiple `Grunt` instances pointing at the same `root_dir` are not supported. On startup, Grunt
+acquires an exclusive advisory lock on `root_dir/grunt.lock`. If the lock is already held,
+`Grunt::new` returns an error with an actionable message. Users running multiple Grunt instances
+must use separate `root_dir` paths.
 
 ### Link (Host↔Guest Fidelity Bridge)
 
 #### ABI Design
 
-Each script compiles to a single self-contained WASI component. The component model's canonical
-ABI is the serialization layer — no serde or bincode is needed anywhere in the guest. Types defined
-in WIT are marshalled across the component boundary by the runtime.
+Each script compiles to a self-contained `wasm32-wasip1` Wasm module. The ABI between host and
+guest is bytes-in/bytes-out: the `_execute` export receives a bincode-serialized request and
+returns a bincode-serialized response (or error). `grunt-sdk` handles encoding and decoding on
+both sides; neither scripts nor host implementations deal with serialization directly.
 
-```
+```text
 Host (Rust)
-    │  typed call: execute(UpdateUserRequest) → Result<UpdateUserResponse, GuestError>
-    │  [component model canonical ABI handles marshalling]
+    │  grunt_sdk encodes Req → bytes; call _execute(ptr, len)
     ▼
-Script Component                           [compiled once per unique script source]
+Script module                              [compiled once per unique script source]
+    │  grunt_sdk decodes bytes → Req
     │  prelude types + script logic
-    │  imports host functions via WIT (fetch-user, save-user)
-    │  exports execute(req) → result<res, guest-error>
+    │  calls host imports via grunt-sdk stubs (encode args, decode return)
+    │  returns Ok(Res) or Err(GuestError)
+    │  grunt_sdk encodes → bytes
     ▼
 Host (Rust)
+    │  grunt_sdk decodes status+payload → Res or GuestError bytes
+    ▼
 ```
 
-The host calls `execute` via Wasmtime's typed component API:
+The bytes-in/bytes-out contract is an implementation detail of `grunt-sdk`, not a user-visible
+API. From the script author's perspective, `execute` takes typed Rust structs and returns typed
+Rust results.
+
+Decode failures follow the call direction: if the host cannot decode the guest's return bytes
+(e.g. a schema mismatch not caught by `template-revision`), the result is `GruntError::HostError`.
+If the guest cannot decode the incoming request bytes, it panics → `GruntError::Trap`. In
+practice, `template-revision` invalidation ensures host and guest are always compiled against the
+same type definitions, so decode failures indicate a Grunt bug, not normal operation.
+
+#### Shared Types
+
+The integrator defines all types shared between host and guest in a Rust crate (or inline via
+`helpers_src`) that both sides depend on. All shared types must implement
+`serde::Serialize + serde::DeserializeOwned`.
+
+Shared types must avoid `usize` and `isize`; use fixed-width integer types (`u32`, `u64`, `i32`,
+`i64`) so the wire representation is explicit across 32-bit guest and 64-bit host builds.
+
+A typical shared types module:
 
 ```rust
-let func = instance.get_typed_func::<(UpdateUserRequest,), (Result<UpdateUserResponse, GuestError>,)>(
-    &mut store, "execute"
-)?;
-let (result,) = func.call_async(&mut store, (request,)).await?;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+pub struct User { pub id: u64, pub name: String, pub email: String, pub active: bool }
+
+#[derive(Serialize, Deserialize)]
+pub enum DbError { NotFound(String), PermissionDenied(String), Internal(String) }
+
+#[derive(Serialize, Deserialize)]
+pub struct UpdateUserRequest  { pub user_id: u64, pub new_name: String }
+
+#[derive(Serialize, Deserialize)]
+pub struct UpdateUserResponse { pub updated_user: User }
+
+#[derive(Serialize, Deserialize)]
+pub enum GuestError { Db(DbError), InvalidInput(String) }
 ```
 
-No serialization code on either side. The component model canonical ABI converts between host Rust
-types and the WIT wire representation automatically.
+This crate (or equivalent inline source) is included in `TemplateSpec.dependencies` (or
+`helpers_src`) so scripts can import types via `use prelude::*`.
 
-#### WIT Interface
+#### Host Functions
 
-The integrator provides a WIT file as part of `TemplateSpec`. This is the single source of truth
-for all shared types and function signatures. The WIT defines one world — `script` — which every
-compiled script implements:
+Scripts call into the host via named Wasm imports. `grunt-sdk` provides macros that generate the
+guest-side import stubs (with encode/decode) and the host-side linker registration (with
+encode/decode), so integrators write plain typed Rust on both sides.
 
-```wit
-package my-app:example@0.1.0;
+**Guest side (in `helpers_src`):**
 
-world script {
-    // Host functions the script can call
-    import db-host: interface {
-        fetch-user: func(id: u64) -> result<user, db-error>;
-        save-user:  func(user: user) -> result<_, db-error>;
-    }
+```rust
+// Integrator-provided helpers.rs — compiled into the template workspace
+grunt_sdk::declare_host_fns! {
+    fn fetch_user(id: u64) -> Result<User, DbError>;
+    fn save_user(user: &User) -> Result<(), DbError>;
+}
 
-    // Shared types
-    record user       { id: u64, name: string, email: string, active: bool }
-    variant db-error  { not-found(string), permission-denied(string), internal(string) }
-
-    // Script I/O — typed, not bytes
-    record update-user-request  { user-id: u64, new-name: string }
-    record update-user-response { updated-user: user }
-    variant guest-error         { db(db-error), invalid-input(string) }
-
-    export execute: func(req: update-user-request)
-        -> result<update-user-response, guest-error>;
+pub struct Db;
+impl Db {
+    pub fn connect() -> Self { Db }
+    pub fn fetch_user(&self, id: u64)    -> Result<User, DbError> { fetch_user(id) }
+    pub fn save_user(&self, user: &User) -> Result<(), DbError>   { save_user(user) }
 }
 ```
 
-All scripts compiled against this `TemplateSpec` share this `execute` signature. Different I/O
-shapes require a separate Grunt instance with a different `TemplateSpec`.
+`declare_host_fns!` generates `extern` Wasm import declarations with serde encode/decode. The
+resulting `Db` struct is the ergonomic API scripts use; the encoding is invisible.
 
-WIT content is part of the `template-revision` hash. Any WIT change invalidates all cached
-artifacts and forces a full rebuild.
+**Host side:**
+
+```rust
+pub trait HostApi<S>: Send + Sync {
+    /// Register host function imports with the Wasmtime linker.
+    fn link(&self, linker: &mut wasmtime::Linker<S>) -> anyhow::Result<()>;
+}
+```
+
+`S` is an integrator-defined host state type threaded through each execution.
+
+Host functions may be sync or async. For async, use a closure that returns an async block
+(stable Rust — no async closure syntax required):
+
+```rust
+pub struct MyHostState {
+    pub db: Arc<MyDbClient>,
+}
+
+impl HostApi<MyHostState> for DbHostImpl {
+    fn link(&self, linker: &mut wasmtime::Linker<MyHostState>) -> anyhow::Result<()> {
+        grunt_sdk::register_host_fn!(linker, "fetch_user",
+            |state: &mut MyHostState, id: u64| async move {
+                state.db.fetch_user(id).await
+            }
+        );
+        grunt_sdk::register_host_fn!(linker, "save_user",
+            |state: &mut MyHostState, user: User| async move {
+                state.db.save_user(&user).await
+            }
+        );
+        Ok(())
+    }
+}
+```
+
+`register_host_fn!` detects whether the closure returns a future and uses `func_wrap_async` or
+`func_wrap` accordingly. Wasmtime is configured in async mode for all `Grunt` instances (required
+for `Script::execute` to be `async`), so both variants are always available.
 
 #### SDK Crate (`grunt-sdk`)
 
-Grunt ships a single `grunt-sdk` crate used in the guest:
+Grunt ships a `grunt-sdk` crate used in the guest and a companion `grunt-sdk-host` crate (or
+feature flag) used on the host:
 
-- `cargo component`-generated WIT bindings (re-exported as `prelude::*`)
-- Ergonomic host-function wrappers (e.g. `Db` wrapping the raw WIT import bindings)
-- The `Execute` trait and `export!` macro so script authors don't see WIT directly
+**Guest (`grunt-sdk`):**
+
+- `export!` macro: wraps `execute` with bytes-in/bytes-out ABI (decode request, encode response,
+  export as `_execute` from generated glue using the edition-appropriate unsafe export attribute)
+- `export!` also exports guest-memory allocation helpers (`alloc`/`dealloc`) used by the host ABI
+  adapter
+- `declare_host_fns!` macro: generates guest-side Wasm import stubs with automatic encode/decode
+- serde + bincode codec: internal, not re-exported
+
+**Host (`grunt-sdk-host`):**
+
+- `register_host_fn!` macro: generates `Linker::func_wrap` or `func_wrap_async` calls (detected
+  by return type) with encode/decode
+- Companion utilities for reading back captured stdout/stderr
 
 Script authors write:
 
@@ -408,34 +535,36 @@ fn execute(req: UpdateUserRequest) -> Result<UpdateUserResponse, GuestError> {
 grunt_sdk::export!(execute);
 ```
 
+No serialization code, no `unsafe` in script code, and no `async`. The encode/decode is entirely
+inside `grunt-sdk`.
+
 #### Guest Error Contract
 
-Guest-domain failures are expressed as WIT variant types in the integrator's `script` world (e.g.
-`guest-error` above). The integrator defines the error variants; Grunt's host-side `GruntError`
-enum wraps them as `GruntError::GuestError(...)`.
-
-There is no Grunt-mandated `GruntGuestError` struct. Error shape is fully integrator-controlled
-via the WIT `guest-error` variant. The only constraint: the `execute` export must return
-`result<Res, guest-error>` where `guest-error` is a WIT variant in the `script` world.
+Guest-domain failures are expressed as integrator-defined Rust error types (serde-serializable
+enum). At the ABI boundary, `grunt-sdk` writes a one-byte status tag followed by payload bytes:
+`0` = success payload (`Res`), `1` = guest-error payload (`GuestError`). Grunt decodes the status
+tag without knowing the guest error type; on `1`, it surfaces `GruntError::GuestError(Vec<u8>)`.
+The integrator can then call `bincode::deserialize::<MyGuestError>(&bytes)` to recover the typed
+value. The error shape is fully integrator-controlled; Grunt imposes no mandatory error struct.
 
 ### Architecture Defaults (MVP)
 
-| Concern | Default |
-|---|---|
-| Workspace isolation | `WorkspaceMode::PerJobCopyPool` |
-| Pool slot retention | `retain_copies = N` per template revision |
-| Template updates | host restart only |
-| Cache invalidation on template change | full clear before serving requests |
-| Compilation | two-phase: `cargo check` then `cargo build` |
-| Toolchain | system-installed; preflight on `Grunt::new` |
-| Hardening | `#![forbid(unsafe_code)]`, `panic = abort`, threads disabled |
-| Compiler profile | `opt-level = 1`, `lto = off`, `debuginfo = 1` |
-| Performance tuning | one global mode toggle (balanced vs max-perf); no per-script tuning |
-| Policy scope | global; per-script/per-call overrides limited and opt-in |
-| ABI | WASI component model; typed `execute` via component canonical ABI; no serde/bincode |
-| WASI | deny-all by default |
-| Guest entrypoint | typed `execute(req) -> result<res, guest-error>` per integrator WIT |
-| Wasmtime cache | enabled by default at `root_dir/cache/wasmtime/` |
+| Concern                               | Default                                                              |
+| ------------------------------------- | -------------------------------------------------------------------- |
+| Workspace isolation                   | `WorkspaceMode::PerJobCopyPool`                                      |
+| Pool slot retention                   | `retain_copies = N` per template revision                            |
+| Template updates                      | host restart only                                                    |
+| Cache invalidation on template change | full clear before serving requests                                   |
+| Compilation                           | two-phase: `cargo check` then `cargo build`                          |
+| Toolchain                             | system-installed; preflight on `Grunt::new`                          |
+| Hardening                             | unsafe forbidden in script source, `panic = abort`, threads disabled |
+| Compiler profile                      | `opt-level = 1`, `lto = off`, `debuginfo = 1`                        |
+| Performance tuning                    | one global mode toggle (balanced vs max-perf); no per-script tuning  |
+| Policy scope                          | global; per-script/per-call overrides limited and opt-in             |
+| ABI                                   | `wasm32-wasip1` module; bytes-in/bytes-out via `grunt-sdk`           |
+| WASI                                  | deny-all by default                                                  |
+| Guest entrypoint                      | typed `execute` wrapped by `grunt_sdk::export!`                      |
+| Wasmtime cache                        | enabled by default at `root_dir/cache/wasmtime/`                     |
 
 ## Worked Example: Host Database API
 
@@ -446,61 +575,85 @@ it, and save it back. The example covers:
 - (a) how the integrator defines the host API and types
 - (b) what the compilation process produces
 - (c) how execution flows at runtime
-- (d) the role WIT plays throughout
+- (d) the role `grunt-sdk` plays throughout
 
 ### (a) Host Definition
 
-#### Step 1: Write the WIT
+#### Step 1: Define Shared Types
 
-The integrator provides a WIT file as part of `TemplateSpec`. This is the single source of truth
-for all types and function signatures. `cargo component` generates consistent Rust code from it
-on both the host and guest sides; nothing else needs to agree on these types.
+The integrator writes a Rust types crate (or includes them in `helpers_src`) containing all types
+shared between host and guest. Everything here is plain Rust with serde derives — no WIT, no IDL.
 
-```wit
-package my-app:db@0.1.0;
+```rust
+// types/src/lib.rs  (included as a path dependency in TemplateSpec)
+use serde::{Deserialize, Serialize};
 
-world script {
-    // Host functions the script can call
-    import db-host: interface {
-        record user      { id: u64, name: string, email: string, active: bool }
-        variant db-error { not-found(string), permission-denied(string), internal(string) }
-        fetch-user: func(id: u64) -> result<user, db-error>;
-        save-user:  func(user: user) -> result<_, db-error>;
-    }
+#[derive(Serialize, Deserialize, Clone)]
+pub struct User { pub id: u64, pub name: String, pub email: String, pub active: bool }
 
-    // Script I/O — typed, no bytes
-    record update-user-request  { user-id: u64, new-name: string }
-    record update-user-response { updated-user: db-host.user }
-    variant guest-error         { db(db-host.db-error), invalid-input(string) }
+#[derive(Serialize, Deserialize)]
+pub enum DbError { NotFound(String), PermissionDenied(String), Internal(String) }
 
-    export execute: func(req: update-user-request)
-        -> result<update-user-response, guest-error>;
+#[derive(Serialize, Deserialize)]
+pub struct UpdateUserRequest  { pub user_id: u64, pub new_name: String }
+
+#[derive(Serialize, Deserialize)]
+pub struct UpdateUserResponse { pub updated_user: User }
+
+#[derive(Serialize, Deserialize)]
+pub enum GuestError { Db(DbError), InvalidInput(String) }
+```
+
+The same crate is compiled into both the template workspace (guest) and linked into the host
+binary. There is one definition; host and guest cannot disagree on field layout or variants.
+
+#### Step 2: Write `helpers_src`
+
+The integrator provides a `helpers.rs` (via `TemplateSpec.helpers_src`) that declares host
+functions and wraps them in an ergonomic API. This is the only file the script author's `Db`
+calls go through.
+
+```rust
+// Compiled into the template workspace as src/helpers.rs
+use crate::prelude::*;
+
+grunt_sdk::declare_host_fns! {
+    fn fetch_user(id: u64) -> Result<User, DbError>;
+    fn save_user(user: &User) -> Result<(), DbError>;
+}
+
+pub struct Db;
+impl Db {
+    pub fn connect() -> Self { Db }
+    pub fn fetch_user(&self, id: u64)    -> Result<User, DbError> { fetch_user(id) }
+    pub fn save_user(&self, user: &User) -> Result<(), DbError>   { save_user(user) }
 }
 ```
 
-One world — `script` — which every compiled script implements. All scripts in a Grunt instance
-share this `execute` signature. Different I/O shapes require a separate Grunt instance.
+#### Step 3: Implement `HostApi` in Rust
 
-#### Step 2: Implement the Host API in Rust
-
-`cargo component` generates a Rust trait from the WIT `db-host` interface:
+The host implements the declared functions and registers them with the Wasmtime linker:
 
 ```rust
-use my_app::db::script::db_host::{Host, User, DbError};
+use my_app_types::{User, DbError};
 
-struct DbHostImpl { pool: Arc<PgPool> }
+struct DbHostImpl;
 
-impl Host for DbHostImpl {
-    async fn fetch_user(&mut self, id: u64) -> Result<User, DbError> {
-        let row = self.pool
+struct HostState {
+    pool: Arc<PgPool>,
+}
+
+impl DbHostImpl {
+    async fn fetch_user(pool: &PgPool, id: u64) -> Result<User, DbError> {
+        let row = pool
             .query_one("SELECT id, name, email, active FROM users WHERE id = $1", &[&(id as i64)])
             .await
             .map_err(|_| DbError::Internal("query failed".into()))?;
         Ok(User { id, name: row.get("name"), email: row.get("email"), active: row.get("active") })
     }
 
-    async fn save_user(&mut self, user: User) -> Result<(), DbError> {
-        self.pool
+    async fn save_user(pool: &PgPool, user: &User) -> Result<(), DbError> {
+        pool
             .execute("UPDATE users SET name=$1, email=$2, active=$3 WHERE id=$4",
                      &[&user.name, &user.email, &user.active, &(user.id as i64)])
             .await
@@ -509,44 +662,55 @@ impl Host for DbHostImpl {
     }
 }
 
-impl HostApi for DbHostImpl {
-    fn link(&self, linker: &mut wasmtime::component::Linker<HostState>) -> anyhow::Result<()> {
-        // Generated by cargo component — no hand-written linker registration.
-        my_app::db::script::db_host::add_to_linker(linker, |state| &mut state.db_host)?;
+impl HostApi<HostState> for DbHostImpl {
+    fn link(&self, linker: &mut wasmtime::Linker<HostState>) -> anyhow::Result<()> {
+        grunt_sdk::register_host_fn!(linker, "fetch_user",
+            |state: &mut HostState, id: u64| async move {
+                DbHostImpl::fetch_user(&state.pool, id).await
+            }
+        );
+        grunt_sdk::register_host_fn!(linker, "save_user",
+            |state: &mut HostState, user: User| async move {
+                DbHostImpl::save_user(&state.pool, &user).await
+            }
+        );
         Ok(())
     }
 }
 ```
 
-#### Step 3: Configure Grunt
+#### Step 4: Configure Grunt
 
 ```rust
-let grunt = Grunt::new(GruntConfig {
+let grunt = Grunt::new(GruntConfig::<HostState> {
     root_dir:              PathBuf::from("./grunt_data"),
     max_concurrent_builds: 4,
     workspace_mode:        WorkspaceMode::PerJobCopyPool { retain_copies: 4 },
     template: TemplateSpec {
-        wit_path:       PathBuf::from("./wit/"),
-        dependencies:   vec![/* any crates scripts need */],
-        helpers_src:    None,
+        dependencies: vec![
+            Dependency::path("my-app-types", "../types"),
+            // any other crates scripts need
+        ],
+        helpers_src:    Some(include_str!("helpers.rs").into()),
         compile_policy: CompilePolicy::default(),
     },
     wasi_policy: WasiPolicy::deny_all(),
-    host:        Box::new(DbHostImpl { pool }),
+    host:        Box::new(DbHostImpl),
 }).await?;
 ```
 
-`Grunt::new` reads the WIT, validates it, and computes `template-revision`.
+`Grunt::new` reads the helpers source, builds the template workspace, and computes
+`template-revision`.
 
 ### (b) Compilation
 
 When `grunt.prepare(source)` is called, the workspace already has:
 
-- Generated WIT bindings (`src/bindings.rs`) from `cargo component`: `User`, `DbError`,
-  `UpdateUserRequest`, `UpdateUserResponse`, `GuestError` as native Rust types.
-- `grunt-sdk` crate: provides the `Execute` trait, `export!` macro, and an ergonomic `Db` wrapper
-  around the raw WIT import stubs (`db.fetch_user(42)` rather than calling generated stubs
-  directly).
+- Shared types (`my-app-types`): `User`, `DbError`, `UpdateUserRequest`, `UpdateUserResponse`,
+  `GuestError` as native Rust types.
+- `grunt-sdk` crate: the `export!` macro and `declare_host_fns!`-generated stubs for
+  `fetch_user` and `save_user`.
+- `src/helpers.rs`: the `Db` ergonomic wrapper.
 - An empty `src/script.rs`, ready to receive the script source.
 
 The script is written to `src/script.rs`. The LLM (or user) writes:
@@ -565,41 +729,46 @@ fn execute(req: UpdateUserRequest) -> Result<UpdateUserResponse, GuestError> {
 grunt_sdk::export!(execute);
 ```
 
-No `unsafe`, no WIT, no serialization, no `async`. `Db` is a thin wrapper: `db.fetch_user(42)`
-calls the WIT import `my-app:db/script/db-host#fetch-user(42)`, routed by Wasmtime to
-`DbHostImpl::fetch_user` at execution time.
+No `unsafe`, no serde, no `async`. `db.fetch_user(42)` calls the generated stub, which encodes
+the `u64` argument with bincode, issues the Wasm import call, and decodes the returned bytes to
+`Result<User, DbError>`.
 
-`cargo component check` validates the script against the WIT types. Type errors in `src/script.rs`
-are returned as normalized diagnostics. `cargo component build` then produces a single self-
-contained WASI component: prelude types + script logic + std. No serde, no bincode.
+`cargo check` validates the script against the prelude types. Type errors in `src/script.rs` are
+returned as normalized diagnostics. `cargo build` then produces a single self-contained
+`wasm32-wasip1` module: shared types + helpers + grunt-sdk + script logic + std.
 
 ### (c) Execution
 
 ```rust
-let response: UpdateUserResponse = script.execute(UpdateUserRequest {
-    user_id:  42,
-    new_name: "Alice Smith".into(),
-}).await?;
+let response: UpdateUserResponse = script.execute(
+    UpdateUserRequest {
+        user_id:  42,
+        new_name: "Alice Smith".into(),
+    },
+    HostState { pool: pool.clone() },
+).await?;
 ```
 
 Runtime data flow:
 
-```
+```text
 Host
-  │  component model canonical ABI marshals UpdateUserRequest
-  ▼  call execute(req)
-Script component instance
+  │  grunt_sdk encodes UpdateUserRequest → bytes
+  ▼  call _execute(ptr, len)
+Script module instance
+  │  grunt_sdk decodes bytes → UpdateUserRequest
   │  db.fetch_user(42)
-  │    └─▶ WIT import: db-host#fetch-user(42)
-  │          └─▶ Wasmtime → DbHostImpl::fetch_user(42) → SQL → User { name: "Bob", ... }
+  │    └─▶ grunt_sdk encodes u64 → bytes; Wasm import call "fetch_user"
+  │          └─▶ Wasmtime → DbHostImpl::fetch_user(42) → SQL → User
+  │                └─▶ grunt_sdk encodes User → bytes; returned to guest
   │  user.name = "Alice Smith"
   │  db.save_user(&user)
-  │    └─▶ WIT import: db-host#save-user(user)
+  │    └─▶ grunt_sdk encodes &User → bytes; Wasm import call "save_user"
   │          └─▶ Wasmtime → DbHostImpl::save_user(user) → SQL write → Ok(())
   │  return Ok(UpdateUserResponse { updated_user: user })
-  │  component model canonical ABI marshals UpdateUserResponse
+  │  grunt_sdk encodes Result<UpdateUserResponse, GuestError> → bytes
   ▼
-Host  ←  UpdateUserResponse
+Host  ←  grunt_sdk decodes bytes → UpdateUserResponse
 ```
 
 Instantiation sequence (per call):
@@ -607,25 +776,24 @@ Instantiation sequence (per call):
 1. Retrieve script `Module` from cache (or compile; cached on first use).
 2. Create a `Store` with resource limits (memory cap, epoch timeout).
 3. Register host functions via `DbHostImpl::link()`.
-4. Instantiate the script component. Call `execute(req)`.
+4. Instantiate the script module. Call `_execute(req_bytes)`.
 
-### (d) WIT's Role
+### (d) `grunt-sdk`'s Role
 
-WIT serves three distinct roles in Grunt:
+`grunt-sdk` plays three roles in the system:
 
-**1. Single type definition.** `User`, `DbError`, `UpdateUserRequest`, `UpdateUserResponse`, and
-`GuestError` are defined once. `cargo component` generates consistent Rust from this for both the
-host (`DbHostImpl` trait) and the guest (`prelude::*` re-exports). Host and guest cannot disagree
-on field names, ordering, or types.
+**1. Type contract enforcement.** `User`, `DbError`, `UpdateUserRequest`, `UpdateUserResponse`, and
+`GuestError` are defined once in the shared types crate. Both the host binary and the template
+workspace depend on this crate. Host and guest cannot disagree on struct layout, field names, or
+variant ordering — the Rust compiler enforces it on both sides at compile time.
 
-**2. Host function contracts and ABI.** `fetch-user` and `save-user` are declared in WIT with
-explicit signatures. `cargo component` generates the `Host` trait on the host side and call stubs
-on the guest side. Crucially, the component model canonical ABI handles all type marshalling for
-both host functions *and* the `execute` return value — no serialization code required anywhere.
-Wasmtime validates at link time that the host's registered functions match the WIT signatures.
+**2. Invisible serialization layer.** `declare_host_fns!` and `export!` hide all serde encode/
+decode behind typed Rust function signatures. Scripts call `db.fetch_user(42)` and receive
+`Result<User, DbError>`. Host functions receive and return typed values. No serialization code
+appears anywhere the integrator or script author writes.
 
-**3. Cache invalidation.** WIT content is part of the `template-revision` hash. Any WIT change —
-adding a field to `User`, changing a function signature, adding a host function — produces a new
+**3. Cache invalidation signal.** `helpers_src` content is part of `template-revision`. Any change
+to the helpers — adding a host function, changing a type, adjusting a wrapper — produces a new
 `template-revision`, invalidating all cached artifacts and forcing a full rebuild.
 
 ## Integrator API
@@ -633,13 +801,13 @@ adding a field to `User`, changing a function signature, adding a host function 
 ### Types
 
 ```rust
-pub struct GruntConfig {
+pub struct GruntConfig<S> {
     pub root_dir:              PathBuf,
     pub max_concurrent_builds: usize,
     pub workspace_mode:        WorkspaceMode,
     pub template:              TemplateSpec,
     pub wasi_policy:           WasiPolicy,
-    pub host:                  Box<dyn HostApi>,
+    pub host:                  Box<dyn HostApi<S>>,
 }
 
 pub enum WorkspaceMode {
@@ -658,12 +826,12 @@ impl WasiPolicy {
     pub fn with_random(mut self) -> Self { /* ... */ }
 }
 
-pub trait HostApi: Send + Sync {
-    /// Add host function imports to the component model linker.
-    fn link(&self, linker: &mut wasmtime::component::Linker<HostState>) -> anyhow::Result<()>;
+pub trait HostApi<S>: Send + Sync {
+    /// Register host function imports with the Wasmtime linker.
+    fn link(&self, linker: &mut wasmtime::Linker<S>) -> anyhow::Result<()>;
 }
 
-pub struct Script {
+pub struct Script<S> {
     pub id: ScriptId,
     pub wasm_hash: [u8; 32],
     /* ... */
@@ -676,8 +844,8 @@ pub type ScriptId = [u8; 32];
 pub enum GruntError {
     /// Compilation failed; contains the normalized diagnostic report.
     CompileError(CompileReport),
-    /// Guest returned a structured error value.
-    GuestError(GruntGuestError),
+    /// Guest returned a structured error value (bincode-encoded; integrator decodes).
+    GuestError(Vec<u8>),
     /// Wasm trap (e.g. out-of-bounds, unreachable).
     Trap(String),
     /// Epoch deadline reached.
@@ -687,8 +855,8 @@ pub enum GruntError {
 }
 ```
 
-`GruntConfig.host` is required. Integrators that need no custom host functions pass a no-op impl;
-this makes the absence of host functions an explicit choice.
+`S` is fully integrator-defined. `GruntConfig.host` is required; integrators that need no custom
+host functions pass a no-op impl over their chosen state type (often `()`).
 
 The API is async-only. Integrators that need a synchronous wrapper can use `tokio::block_on` or
 similar.
@@ -696,7 +864,7 @@ similar.
 ### Initialization
 
 ```rust
-let grunt = Grunt::new(GruntConfig {
+let grunt = Grunt::new(GruntConfig::<MyHostState> {
     root_dir: PathBuf::from("./grunt_data"),
     max_concurrent_builds: 4,
     workspace_mode: WorkspaceMode::PerJobCopyPool { retain_copies: 4 },
@@ -719,27 +887,31 @@ let script = match grunt.prepare(llm_code).await {
 };
 
 // 2) Execute typed call
-let result: MyResponseType = script.execute(my_request_data).await?;
+let result: MyResponseType = script.execute(my_request_data, my_host_state).await?;
 ```
 
 ### `Script::execute` Signature
 
 ```rust
-impl Script {
+impl<S> Script<S> {
     /// Execute the compiled script with a request payload.
     ///
-    /// Each call instantiates a fresh Wasm store with its own resource limits.
+    /// Each call instantiates a fresh Wasm store with its own resource limits and caller-supplied
+    /// host state.
     /// The same `Script` may be called concurrently.
     pub async fn execute<Req: Serialize, Res: DeserializeOwned>(
         &self,
         req: Req,
+        host_state: S,
     ) -> Result<Res, GruntError> {
         /* ... */
     }
 }
 ```
 
-Each call instantiates a fresh composed Store (base + logic). Instance pooling is deferred until
+The API is typed-only; there is no `execute_bytes` escape hatch in MVP. Resource limits
+(timeout, memory cap) are global — no per-call overrides. Host state lifecycle is
+integrator-controlled via the `host_state` argument (`S`). Instance pooling is deferred until
 benchmarks show it is needed.
 
 ## Compilation Pipeline
@@ -750,9 +922,11 @@ end-to-end flow for a single `prepare()` call.
 ### Inputs
 
 - `source: String` — the script logic
-- workspace template (prelude types + WIT bindings + `grunt-sdk`; dependencies from `TemplateSpec`)
-- `template-revision` (covers toolchain, WIT, deps, policy, Grunt version — all fixed at startup)
-- policy knobs (default hardening: `#![forbid(unsafe_code)]`, `panic = abort`, threads disabled)
+- workspace template (prelude types + `helpers_src` + `grunt-sdk`; dependencies from `TemplateSpec`)
+- `template-revision` (covers toolchain, helpers content, deps, policy, Grunt version — all fixed
+  at startup)
+- policy knobs (default hardening: unsafe forbidden in script source, `panic = abort`, threads
+  disabled)
 
 ### Stages
 
@@ -771,7 +945,8 @@ end-to-end flow for a single `prepare()` call.
      pre-compilation static analysis on `src/script.rs`.
    - Block compile-time ambient-access macros (`include_*`, `env!`, `option_env!`) by default via
      pre-compilation static analysis.
-   - Enforce source policy (including `#![forbid(unsafe_code)]` and banned macros/attributes).
+   - Enforce source policy (including "unsafe forbidden in script source" and banned
+     macros/attributes).
    - Apply compile defaults `panic = abort` and threads disabled.
 
    Static analysis is done via token scan (not full AST parse) on `src/script.rs` before any
@@ -786,18 +961,18 @@ end-to-end flow for a single `prepare()` call.
    - If hit: return `Script` referencing cached artifacts.
 
 5. **Typecheck phase (required)**
-   - Run `cargo check --target wasm32-wasip2 --locked --frozen --offline --message-format=json`.
+   - Run `cargo check --target wasm32-wasip1 --locked --frozen --offline --message-format=json`.
    - Rationale: `cargo check` is significantly faster than `cargo build`; returning errors early
      avoids the full codegen cost for scripts with type errors (the common LLM failure mode).
    - If errors: return `CompileError` immediately and skip build.
 
 6. **Build artifact**
-   - Run `cargo component build --target wasm32-wasip2 --locked --frozen --offline`.
-   - Output is a single self-contained WASI component: prelude types + script logic + std.
-   - No serde or bincode in the guest; component model canonical ABI handles marshalling.
+   - Run `cargo build --target wasm32-wasip1 --locked --frozen --offline --message-format=json`.
+   - Output is a single self-contained `wasm32-wasip1` module containing shared types, helpers,
+     grunt-sdk, script logic, and std.
    - Extract wasm output path.
-   - Validate WIT export contract: exactly one `execute` export matching the WIT world signature;
-     zero or unexpected exports → error.
+   - Validate required ABI exports (`_execute`, `alloc`, `dealloc`) and signatures.
+   - Additional exports are ignored for MVP.
 
 7. **Persist artifacts + index**
    - Store wasm bytes, metadata.
@@ -816,14 +991,19 @@ The Execution Pipeline describes a single `Script::execute()` call.
    - After first load the `Module` is resident; concurrent calls to the same script share it.
 
 2. **Instantiate**
-   - Create a per-call `Store` with resource limits (memory cap, epoch timeout).
+   - Create a per-call `Store` with resource limits (memory cap, epoch timeout) and caller-provided
+     host state (`S`).
    - Register host functions via `HostApi::link()`.
-   - Instantiate the script component via `wasmtime::component::Linker`.
+   - Instantiate the script module via `wasmtime::Linker`.
 
 3. **Invoke**
-   - Call the typed `execute` export via Wasmtime's component API.
-   - Component model canonical ABI marshals the request in and the response out.
-   - Host function calls within the script are routed to `HostApi` implementations synchronously.
+   - Encode request to bytes via `grunt-sdk` codec.
+   - Call the `_execute` export, passing encoded request.
+   - Decode the returned ABI envelope (`status_tag + payload`).
+   - If status = `0`, decode payload to `Res`.
+   - If status = `1`, return `GruntError::GuestError(payload_bytes)`.
+   - Host function calls within the script are routed to `HostApi` implementations (sync or async,
+     depending on how each import is registered).
 
 4. **Classify outcome**
    - success / guest error / trap / timeout / host error.
@@ -866,13 +1046,14 @@ Returned as a normalized report:
 
 Note: the `file` field will show `src/lib.rs` for errors in the generated wrapper and
 `src/script.rs` for errors in user-provided code. LLM feedback loops should filter to
-`src/script.rs` spans.
+`src/script.rs` spans. Grunt does not ship an LLM prompt formatter; shaping diagnostic JSON into
+a repair prompt is application-specific and the integrator's responsibility.
 
 ### Runtime Errors
 
 - `timeout`
 - `trap` (with trap code/message)
-- `guest_error` (`GruntGuestError { code, message, data }`)
+- `guest_error` (bincode bytes; integrator decodes to their concrete error type)
 - `host_error` (linking, decode/encode, I/O)
 
 ## Security Model
@@ -890,7 +1071,7 @@ Scripts cannot influence:
 
 - `Cargo.toml`, `Cargo.lock`, or the dependency graph
 - `src/prelude.rs`
-- build scripts or proc-macro behavior
+- which build scripts or proc-macro crates are present in the dependency graph
 
 Per-script builds:
 
@@ -924,7 +1105,8 @@ Per-script builds:
 
 These defaults are active unless explicitly overridden by the integrator:
 
-- `#![forbid(unsafe_code)]` injected via generated `src/lib.rs`
+- unsafe is forbidden in user script source (`src/script.rs`); generated ABI glue may use the
+  minimal unsafe export/import attributes required by the Rust edition
 - compile with `panic = abort`
 - threads disabled
 
@@ -932,16 +1114,29 @@ These defaults are active unless explicitly overridden by the integrator:
 
 ### Observability
 
-Grunt emits structured events and metrics:
+Grunt emits structured events and metrics via `tracing` spans and counters. There is no default
+subscriber; integrators wire up their own. Grunt emits spans and events but never configures
+output.
 
-- build time (check phase / build phase), cache hit rate
-- diagnostic counts per level/code
-- execution time, timeout rate
-- trap rate and top trap reasons
-- artifact cache size, evictions
+Stable metric names (emitted as `tracing` fields on structured events):
 
-Grunt uses `tracing` with no default subscriber. Integrators wire up their own subscriber; Grunt
-emits spans and events but never configures output.
+| Metric                           | Labels                           | Description                       |
+| -------------------------------- | -------------------------------- | --------------------------------- |
+| `grunt.build.duration_ms`        | `phase`, `result`                | Build phase duration              |
+| `grunt.build.cache_hits_total`   | —                                | Artifact cache hits               |
+| `grunt.build.cache_misses_total` | —                                | Artifact cache misses             |
+| `grunt.execute.duration_ms`      | `result` (runtime outcome class) | Per-call execution time           |
+| `grunt.execute.timeouts_total`   | —                                | Epoch-interrupted executions      |
+| `grunt.execute.traps_total`      | —                                | Wasm traps (includes panics)      |
+| `grunt.cache.size_bytes`         | —                                | On-disk artifact cache size       |
+| `grunt.cache.evictions_total`    | —                                | LRU evictions from artifact cache |
+
+For `grunt.build.duration_ms`, `phase` values are `lookup`, `check`, and `build`, and `result`
+values are `success` or `error`. For `grunt.execute.duration_ms`, `result` follows runtime
+outcomes: `success`, `guest_error`, `trap`, `timeout`, `host_error`.
+
+Script identity is tracked by the first 8 hex characters of the cache-key hash (enough to
+correlate log entries for a given script without high-cardinality label explosion).
 
 ### Testing Strategy
 
@@ -953,53 +1148,25 @@ emits spans and events but never configures output.
 
 ## Open Questions Checklist
 
-Use this as the working queue for the next iteration passes. Questions embedded in the document
-above are in addition to the following.
+Use this as the working queue for the next iteration passes.
 
-### Vault (Execution)
+### ABI and SDK
 
-- [ ] **Panic/trap mapping:** define how guest panics and traps are surfaced (structured error type
-      vs raw trap string).
-- [ ] **Concurrency in execution:** `Script::execute` is instantiate-per-call; confirm this is
-      sufficient or define an instance pool for hot scripts.
+- [ ] **`declare_host_fns!` feasibility spike:** confirm the macro approach generates correct
+      Wasm imports and that Wasmtime's `func_wrap`/`func_wrap_async` handles the bincode
+      encode/decode correctly end-to-end.
+- [ ] **Artifact size benchmark:** measure a realistic `wasm32-wasip1` artifact with serde +
+      bincode + shared types + script logic. If artifacts are consistently >3 MB, revisit whether
+      a two-phase (base + logic) compile strategy is worth the complexity.
 
-### WIT and Component Model
+### Testing and Performance
 
-- [ ] **WIT validation at startup:** define what Grunt checks when reading the integrator's WIT
-      (valid syntax, required `execute` export present, required world name, etc.).
-- [ ] **Feasibility spike:** confirm that a single self-contained `cargo component` build with the
-      prelude + script + std produces working typed `execute` calls via Wasmtime's component API.
-      Measure artifact sizes and instantiation latency.
-- [ ] **WIT type constraints:** identify any WIT type limitations that affect integrator ergonomics
-      (e.g. recursive types, generic-like patterns, optional fields).
-
-### Caching and Persistence
-
-- [ ] **Artifact layout on disk:** directory structure under `root_dir` (workspace, targets, wasm
-      artifacts, compiled blobs, logs).
-- [ ] **Eviction policy details:** do we support explicit "pin" semantics for hot scripts, and what
-      race guarantees do we provide around eviction vs active use?
-- [ ] **Crash consistency:** what invariants must hold if the process dies mid-build/mid-write?
-      Define two-phase commit/tombstoning strategy.
-- [ ] **Cross-process locking:** if multiple processes point at the same `root_dir`, what happens?
-      Do we forbid it or lock?
-
-### DX and API Ergonomics
-
-- [ ] **Typed vs untyped call:** do we expose both (`call_bytes` and `call<T,U>`) for
-      flexibility/debugging?
-- [ ] **Per-call overrides:** do we allow timeouts/memory caps per call (within global maxima)?
-- [ ] **LLM feedback helpers:** do we ship a helper to format diagnostics into "LLM-friendly"
-      prompts (or keep it raw JSON only)?
-
-### Observability and Testing
-
-- [ ] **Metric names + cardinality:** define stable metrics and avoid high-cardinality labels (e.g.,
-      hashing scripts vs logging IDs).
-- [ ] **Sandbox test gaps:** add coverage beyond current timeout/memory cases (e.g., huge stdout,
-      recursion/stack overflow).
+- [ ] **Sandbox test gaps:** add coverage beyond timeout/memory cases (e.g. huge stdout,
+      recursion/stack overflow, host function panic).
 - [ ] **Performance harness:** define benchmarks for: cold build, warm build, cache hit,
       instantiation, call latency.
+- [ ] **Path-dependency fingerprinting:** specify the exact digest algorithm and scope for
+      `template-revision` (canonicalization and symlink handling for full-content startup hashing).
 
 ### Documentation
 
