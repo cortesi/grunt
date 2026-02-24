@@ -349,8 +349,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             )
         })
         .await
-        .map_err(|err| GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}")))?
-        ?;
+        .map_err(|err| GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}")))??;
 
         tracing::info!(
             phase = "build",

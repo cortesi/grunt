@@ -26,6 +26,7 @@ tracing.workspace = true
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 grunt-guest = { path = "../grunt-guest" }
+syn = { workspace = true, features = ["visit"] }
 
 [dev-dependencies]
 criterion.workspace = true

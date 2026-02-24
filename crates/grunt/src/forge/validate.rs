@@ -3,14 +3,13 @@
 use std::collections::BTreeSet;
 
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
+use syn::visit::Visit;
 
 use crate::config::CompilePolicy;
 use crate::error::GruntError;
 
 /// Validate source according to compile policy.
 pub fn validate_source(source: &str, policy: &CompilePolicy) -> Result<(), GruntError> {
-    validate_lines(source, policy)?;
-
     let tokens: TokenStream = match source.parse() {
         Ok(tokens) => tokens,
         Err(_) => return Ok(()),
@@ -30,51 +29,45 @@ pub fn validate_source(source: &str, policy: &CompilePolicy) -> Result<(), Grunt
         }
     }
 
-    scan_tokens(tokens, policy, &banned)
-}
+    scan_tokens(tokens, policy, &banned)?;
 
-fn validate_lines(source: &str, policy: &CompilePolicy) -> Result<(), GruntError> {
-    let mut previous_path_attr = false;
-
-    for (idx, line) in source.lines().enumerate() {
-        let line_no = idx as u32 + 1;
-        let trimmed = line.trim();
-
-        if trimmed.starts_with("#[path") {
-            previous_path_attr = true;
-            continue;
-        }
-
-        if previous_path_attr {
-            if trimmed.starts_with("mod ") {
-                return Err(GruntError::synthetic_compile_error(
-                    "`#[path]` on modules is not allowed",
-                    line_no,
-                ));
-            }
-            // Blank lines and line comments do not cancel a pending #[path].
-            if trimmed.is_empty() || trimmed.starts_with("//") {
-                continue;
-            }
-            previous_path_attr = false;
-        }
-
-        if trimmed.starts_with("mod ") && trimmed.ends_with(';') && !trimmed.contains('{') {
-            return Err(GruntError::synthetic_compile_error(
-                "external module declarations are not allowed",
-                line_no,
-            ));
-        }
-
-        if policy.forbid_unsafe && contains_word(trimmed, "unsafe") {
-            return Err(GruntError::synthetic_compile_error(
-                "`unsafe` is forbidden by compile policy",
-                line_no,
-            ));
+    if let Ok(file) = syn::parse_file(source) {
+        let mut visitor = ModValidator { errors: Vec::new() };
+        visitor.visit_file(&file);
+        if let Some(err) = visitor.errors.into_iter().next() {
+            return Err(err);
         }
     }
 
     Ok(())
+}
+
+struct ModValidator {
+    errors: Vec<GruntError>,
+}
+
+impl<'ast> Visit<'ast> for ModValidator {
+    fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
+        for attr in &i.attrs {
+            if attr.path().is_ident("path") {
+                let line = i.mod_token.span.start().line as u32;
+                self.errors.push(GruntError::synthetic_compile_error(
+                    "`#[path]` on modules is not allowed",
+                    line,
+                ));
+            }
+        }
+
+        if i.content.is_none() {
+            let line = i.mod_token.span.start().line as u32;
+            self.errors.push(GruntError::synthetic_compile_error(
+                "external module declarations are not allowed",
+                line,
+            ));
+        }
+
+        syn::visit::visit_item_mod(self, i);
+    }
 }
 
 fn scan_tokens(
@@ -124,11 +117,6 @@ fn scan_group(
         scan_tokens(group.stream(), policy, banned_macros)?;
     }
     Ok(())
-}
-
-fn contains_word(line: &str, word: &str) -> bool {
-    line.split(|c: char| !c.is_alphanumeric() && c != '_')
-        .any(|token| token == word)
 }
 
 #[cfg(test)]
