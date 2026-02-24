@@ -82,7 +82,7 @@ Grunt generates and owns these files:
 - `Cargo.toml` and `Cargo.lock` — derived from `TemplateSpec` only; `Cargo.lock` is committed so
   per-script builds run with `--frozen` (which implies `--locked` + `--offline`).
 - `src/lib.rs` — generated component wrapper: re-exports prelude types and wires
-  `#[grunt::main]` to the component `execute(payload)` export.
+  `#[grunt_guest::main]` to the component `execute(payload)` export.
 - `wit/grunt-runtime.wit` — Grunt-owned internal WIT world for host dispatch and execute entry.
 - `src/prelude.rs` — re-exports all public items from `TemplateSpec.dependencies` and
   `helpers_src`. Scripts access these via `use prelude::*`.
@@ -301,22 +301,22 @@ pub mod codex {
 }
 ```
 
-`grunt-sdk`, `grunt-sdk-host`, and `GruntError::as_guest_error` call `codex::{encode, decode}`
+`grunt-guest`, `grunt`, and `GruntError::as_guest_error` call `codex::{encode, decode}`
 and do not depend directly on `wincode` APIs.
 
-#### `grunt-sdk` (guest)
+#### `grunt-guest` (guest crate)
 
 ```rust
 // Attribute macro on the script entrypoint. Generates the component `execute`
 // export and codex encode/decode glue for payload/result bytes.
 // Scripts contain no serialization code, no unsafe, and no async.
-#[grunt::main]
+#[grunt_guest::main]
 fn execute(req: Req) -> Result<Res, Err>   // standard: typed request and response
 
-#[grunt::main]
+#[grunt_guest::main]
 fn execute()         -> Result<Res, Err>   // no input; useful for query-only scripts
 
-#[grunt::main]
+#[grunt_guest::main]
 fn execute(req: Req)                       // fire-and-forget; internally Result<(), ()>
 ```
 
@@ -328,18 +328,20 @@ fn execute(req: Req)                       // fire-and-forget; internally Result
 // expands &T to an owned T for wire encoding. The host always receives an owned value
 // regardless of whether the guest declaration uses a reference. &T does not reduce
 // serialization cost.
-grunt_sdk::declare_host_fns! {
+grunt_guest::declare_host_fns! {
     fn fetch_user(id: u64) -> Result<User, DbError>;
     fn save_user(user: &User) -> Result<(), DbError>;
 }
 ```
 
-#### `grunt-sdk-host` (host)
+#### `grunt` (host crate — host functions)
+
+`register_host_fn!` is part of the main `grunt` crate; no separate host SDK crate is needed.
 
 ```rust
 // Registers typed handlers in Grunt's internal host registry with codex
 // encode/decode. Sync and async handlers are supported.
-grunt_sdk::register_host_fn!(registry, "fetch_user",
+grunt::register_host_fn!(registry, "fetch_user",
     |state: &mut S, id: u64| async move { state.db.fetch_user(id).await }
 );
 ```
@@ -399,10 +401,10 @@ Internally, Grunt uses `wasmtime::component::Linker<S>` and bindings generated w
 | Hardening                             | unsafe forbidden in script source, `panic = abort`, threads disabled |
 | Compiler profile                      | `opt-level = 1`, `lto = off`, `debuginfo = 1`                        |
 | Performance tuning                    | one global mode toggle (balanced vs max-perf); no per-script tuning  |
-| ABI                                   | `wasm32-wasip2` component; internal WIT world hidden by `grunt-sdk`  |
+| ABI                                   | `wasm32-wasip2` component; internal WIT world hidden by `grunt-guest` |
 | Wire codec                            | `wincode`, accessed only through the `codex` module                  |
 | WASI                                  | deny-all by default                                                  |
-| Guest entrypoint                      | `#[grunt::main]` attribute macro                                     |
+| Guest entrypoint                      | `#[grunt_guest::main]` attribute macro                               |
 | Wasmtime native cache                 | enabled at `root_dir/cache/wasmtime/`                                |
 | Startup warmup build                  | enabled; disable via `GruntConfig::skip_warmup`                      |
 
@@ -711,7 +713,7 @@ let result: MyRes = script.execute(my_request, my_host_state).await?;
 This section walks end-to-end through a concrete example. The integrator exposes a `Db` struct
 with two operations: `fetch_user(id) -> User` and `save_user(user)`. Scripts fetch a user, modify
 it, and save it back. The example covers: (a) host API and type definitions, (b) compilation,
-(c) execution flow, and (d) the role `grunt-sdk` plays.
+(c) execution flow, and (d) the role `grunt-guest` plays.
 
 ### (a) Host Definition
 
@@ -749,7 +751,7 @@ the script author's `Db` calls go through.
 // src/helpers.rs — compiled into the template workspace via TemplateSpec.helpers_src
 use crate::prelude::*;
 
-grunt_sdk::declare_host_fns! {
+grunt_guest::declare_host_fns! {
     fn fetch_user(id: u64) -> Result<User, DbError>;
     fn save_user(user: &User) -> Result<(), DbError>;
 }
@@ -793,12 +795,12 @@ impl DbHostImpl {
 
 impl HostApi<HostState> for DbHostImpl {
     fn register(&self, registry: &mut HostRegistry<HostState>) -> anyhow::Result<()> {
-        grunt_sdk::register_host_fn!(registry, "fetch_user",
+        grunt::register_host_fn!(registry, "fetch_user",
             |state: &mut HostState, id: u64| async move {
                 DbHostImpl::fetch_user(&state.pool, id).await
             }
         );
-        grunt_sdk::register_host_fn!(registry, "save_user",
+        grunt::register_host_fn!(registry, "save_user",
             |state: &mut HostState, user: User| async move {
                 DbHostImpl::save_user(&state.pool, &user).await
             }
@@ -838,14 +840,14 @@ let grunt = Grunt::new(GruntConfig::<HostState> {
 
 ### (b) Compilation
 
-When `grunt.prepare(source)` is called, the workspace already has shared types, `grunt-sdk`
+When `grunt.prepare(source)` is called, the workspace already has shared types, `grunt-guest`
 stubs for `fetch_user` and `save_user`, and `src/helpers.rs` with the `Db` wrapper. The script
 is written to `src/script.rs`:
 
 ```rust
 use prelude::*;  // User, Db, UpdateUserRequest, UpdateUserResponse, GuestError
 
-#[grunt::main]
+#[grunt_guest::main]
 fn execute(req: UpdateUserRequest) -> Result<UpdateUserResponse, GuestError> {
     let db = Db::connect();
     let mut user = db.fetch_user(req.user_id)?;
@@ -877,22 +879,22 @@ Runtime data flow:
 
 ```text
 Host
-  │  grunt_sdk encodes UpdateUserRequest → bytes
+  │  grunt encodes UpdateUserRequest → bytes
   ▼  call execute(payload)
 Script component instance
-  │  grunt_sdk decodes bytes → UpdateUserRequest
+  │  grunt_guest decodes bytes → UpdateUserRequest
   │  db.fetch_user(42)
-  │    └─▶ grunt_sdk encodes u64 → bytes; call host.call("fetch_user", payload)
+  │    └─▶ grunt_guest encodes u64 → bytes; call host.call("fetch_user", payload)
   │          └─▶ Grunt host registry dispatch → DbHostImpl::fetch_user(42) → SQL → User
-  │                └─▶ grunt_sdk encodes User → bytes; returned to guest callsite
+  │                └─▶ grunt encodes User → bytes; returned to guest callsite
   │  user.name = "Alice Smith"
   │  db.save_user(&user)
-  │    └─▶ grunt_sdk encodes User → bytes; call host.call("save_user", payload)
+  │    └─▶ grunt_guest encodes User → bytes; call host.call("save_user", payload)
   │          └─▶ Grunt host registry dispatch → DbHostImpl::save_user(user) → SQL write → Ok(())
   │  return Ok(UpdateUserResponse { updated_user: user })
-  │  grunt_sdk encodes Result → bytes
+  │  grunt_guest encodes Result → bytes
   ▼
-Host  ←  grunt_sdk decodes bytes → UpdateUserResponse
+Host  ←  grunt decodes bytes → UpdateUserResponse
 ```
 
 Instantiation sequence per call:
@@ -902,13 +904,13 @@ Instantiation sequence per call:
 3. Instantiate via the pre-built component linker and generated bindings.
 4. Call `execute(payload)`.
 
-### (d) `grunt-sdk`'s Role
+### (d) `grunt-guest`'s Role
 
 **Type contract enforcement.** Shared types are defined once and depended on by both sides. Host
 and guest cannot disagree on struct layout or variant ordering — the Rust compiler enforces it at
 build time.
 
-**Invisible serialization.** `declare_host_fns!` and `#[grunt::main]` hide all encode/decode
+**Invisible serialization.** `declare_host_fns!` and `#[grunt_guest::main]` hide all encode/decode
 behind typed Rust function signatures. Scripts call `db.fetch_user(42)` and receive
 `Result<User, DbError>`. No serialization code appears in integrator or script code.
 
@@ -976,7 +978,7 @@ A single `PreparedScript::execute()` call:
      accessed inside handlers via `store.data_mut()`.
 
 3. **Invoke**
-   - Encode `Req` → bytes via `grunt-sdk` codec.
+   - Encode `Req` → bytes via `grunt-guest` codec.
    - Call component export `execute(payload)`; decode `result<list<u8>, list<u8>>`.
    - `ok(payload)`: decode payload → `Res`. `err(payload)`: return `GruntError::GuestError(bytes)`.
    - Host function calls are dispatched via the internal WIT import `host.call`.
@@ -1137,9 +1139,6 @@ log entries without high-cardinality label explosion).
 - [ ] **Artifact size benchmark:** measure a realistic `wasm32-wasip2` component with serde +
       wincode + shared types + script logic. If artifacts are consistently >3 MB, revisit whether
       a two-phase (base + logic) compile strategy is worth the complexity.
-- [ ] **`grunt-sdk` vs `grunt-sdk-host` packaging:** resolve as two separately published crates
-      (`grunt-sdk` / `grunt-sdk-host`) or one crate with a `host` feature gate. Two crates
-      avoids leaking host dependencies (Wasmtime) into guest builds.
 - [ ] **Codex contract tests:** add golden compatibility tests for `codex::{encode, decode}`
       across host↔guest roundtrips and cache replay to prevent accidental wire-format drift.
 
