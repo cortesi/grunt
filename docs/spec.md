@@ -97,7 +97,7 @@ Integrator-controlled inputs (`TemplateSpec`):
 ```rust
 pub struct TemplateSpec {
     pub dependencies:   Vec<Dependency>,
-    pub helpers_src:    Option<String>, // optional Rust source compiled into the template
+    pub helpers_src:    std::collections::HashMap<std::path::PathBuf, String>, // relative path -> Rust source, compiled into template
     pub compile_policy: CompilePolicy,
 }
 pub struct Dependency {
@@ -139,7 +139,9 @@ Untrusted script input:
 Startup Initialization:
 
 - When `Grunt::new` creates or validates the template workspace, it performs an initial
-  `cargo fetch` (and optionally a dummy build) to populate the local Cargo cache.
+  `cargo fetch` followed by a warmup build against a trivial script to populate the local Cargo
+  cache and pre-fill incremental artifacts. This warmup is default-on; set `skip_warmup: true`
+  in `GruntConfig` to disable it (useful in CI environments where cold builds are acceptable).
 - Subsequent per-script builds run with `--offline`, which prevents Cargo from performing
   dependency-network access during script compilation.
 
@@ -159,12 +161,25 @@ Build execution defaults:
 uses serde with bincode hidden inside `grunt-sdk`; script authors and host implementations never
 handle serialization directly. The `execute` export and all host function imports use a
 bytes-in/bytes-out contract that `grunt-sdk` encodes and decodes transparently on both sides.
-For `_execute(ptr, len)` calls, `grunt-sdk` exports guest-memory allocation helpers (`alloc` and
-`dealloc`) that the host uses to provision request/response buffers.
+For `_execute(ptr, len)` calls, `grunt-sdk` exports guest-memory allocation helpers (`alloc` and `dealloc`) that the host uses to provision request/response buffers. Wasm functions can only return primitive integers, so `_execute` returns a single `u64` packing the response buffer's pointer and length (`(ptr << 32) | len`). The host reads the encoded response from guest memory at that pointer, decodes it, and then calls `dealloc(ptr, len)` to free the buffer.
+
+All host function imports use the fixed Wasm module name `"grunt"` (i.e., every import is of the
+form `(import "grunt" "fetch_user" ...)`). `declare_host_fns!` generates `extern` blocks under
+this module name; `register_host_fn!` registers closures under the same `"grunt"` namespace in
+the Wasmtime linker. Integrators do not need to specify the module name anywhere — it is an
+opaque implementation detail of `grunt-sdk`.
+
+This design uses serde/bincode rather than the Wasm Component Model (WIT/WASM-IDL). For a
+Rust-to-Rust system both sides compile from the same Rust type definitions, so the compiler
+enforces the type contract at build time without a parallel IDL. WIT adds foreign toolchain
+dependencies and a separate schema language that must be kept in sync with the Rust types; that
+tradeoff does not pay off here.
 
 Prelude policy:
 
-- `src/prelude.rs` may include type/trait declarations, constants, and function/method bodies.
+- The generated `src/prelude.rs` re-exports all public items from each crate in
+  `TemplateSpec.dependencies` and all public items from `helpers_src`. Scripts access these via
+  `use prelude::*`.
 - Scripts compile against the generated prelude but cannot mutate it.
 
 Dependency and compile-time execution policy:
@@ -304,8 +319,7 @@ Execution outcomes are classified into:
 - host error (linking failures, serialization failures, etc.)
 
 Because scripts compile with `panic = abort`, guest panics produce a Wasm `unreachable`
-instruction, which Wasmtime surfaces as a trap. All traps are returned as
-`GruntError::Trap(message)` where `message` is Wasmtime's trap description string.
+instruction, which Wasmtime surfaces as a trap. When a trap occurs, Grunt returns `GruntError::Trap(message, captured_stderr)` where `message` is Wasmtime's trap description string and `captured_stderr` contains the trailing output written to stderr right before the trap. Since `wasm32-wasip1` with `panic = abort` flushes the precise panic message (e.g. file, line, and reason) to stderr prior to executing the `unreachable` instruction, surfacing this trailing stderr chunk makes guest panics incredibly actionable for LLM self-repair.
 
 #### WASI Policy
 
@@ -324,7 +338,12 @@ directory, and selected environment variables). Grunt never implicitly inherits 
 Guest stdout/stderr is captured to a bounded buffer (cap: 64 KiB per execution) and returned
 alongside the execution result. Scripts can use `println!` for diagnostic output without
 polluting the host process's stdio. Captured output is surfaced in the result type separately
-from the serialized response payload.
+from the serialized response payload. Output beyond 64 KiB is silently truncated; truncation is
+not surfaced as an error.
+
+Note: when clocks are not enabled (the default), scripts cannot use `std::time::Instant`,
+`SystemTime`, or any timing APIs that require the WASI clock syscall. Integrators should call
+`WasiPolicy::with_clocks()` deliberately when scripts need time measurements.
 
 #### Compiled-Code Caching
 
@@ -558,7 +577,10 @@ is unsupported when in-process panic isolation is required.
 Because Wasmtime's async support uses fiber-based stack switching, guest scripts can call async
 host functions from normal synchronous guest code (for example: `db.fetch_user(42)?`). When the
 host future yields, Wasmtime suspends guest execution and resumes it when ready. No guest-side
-executor is required.
+executor is required. The fiber overhead per host function call is typically 3–10 µs regardless
+of whether the call is actually async; this is present even for synchronous host functions.
+Integrators with latency-sensitive workloads should measure host call overhead in their
+deployment.
 
 #### SDK Crate (`grunt-sdk`)
 
@@ -567,12 +589,10 @@ feature flag) used on the host:
 
 **Guest (`grunt-sdk`):**
 
-- `export!` macro: wraps `execute` with bytes-in/bytes-out ABI (decode request, encode response,
-  export as `_execute` from generated glue using the edition-appropriate unsafe export attribute)
-- `export!` also exports guest-memory allocation helpers (`alloc`/`dealloc`) used by the host ABI
-  adapter
-- `declare_host_fns!` macro: generates guest-side Wasm import stubs with automatic encode/decode
-- serde + bincode codec: internal, not re-exported
+- `#[grunt::main]` attribute macro: wraps the entrypoint function with the bytes-in/bytes-out ABI (decode request, encode response, export as `_execute` using the edition-appropriate unsafe export attribute).
+- `#[grunt::main]` also exports guest-memory allocation helpers (`alloc`/`dealloc`) used by the host ABI adapter.
+- `declare_host_fns!` macro: generates guest-side Wasm import stubs with automatic encode/decode.
+- serde + bincode codec: internal, not re-exported.
 
 **Host (`grunt-sdk-host`):**
 
@@ -585,18 +605,22 @@ Script authors write:
 ```rust
 use prelude::*;  // User, Db, UpdateUserRequest, UpdateUserResponse, GuestError
 
+#[grunt::main]
 fn execute(req: UpdateUserRequest) -> Result<UpdateUserResponse, GuestError> {
     // script logic — no serde, no bytes, no unsafe
 }
-
-grunt_sdk::export!(execute);
 ```
 
-`export!` supports three function forms, all valid:
+`#[grunt::main]` supports three function forms, all valid:
 
 ```rust
+#[grunt::main]
 fn execute(req: Req) -> Result<Res, Err>   // standard: typed request and response
+
+#[grunt::main]
 fn execute()         -> Result<Res, Err>   // no input; useful for query-only scripts
+
+#[grunt::main]
 fn execute(req: Req)                       // fire-and-forget; maps to Result<(), ()> internally
 ```
 
@@ -630,7 +654,7 @@ value. The error shape is fully integrator-controlled; Grunt imposes no mandator
 | Policy scope                          | global; per-script/per-call overrides limited and opt-in             |
 | ABI                                   | `wasm32-wasip1` module; bytes-in/bytes-out via `grunt-sdk`           |
 | WASI                                  | deny-all by default                                                  |
-| Guest entrypoint                      | typed `execute` wrapped by `grunt_sdk::export!`                      |
+| Guest entrypoint                      | typed `execute` wrapped by `#[grunt::main]`                      |
 | Wasmtime cache                        | enabled by default at `root_dir/cache/wasmtime/`                     |
 
 ## Worked Example: Host Database API
@@ -763,7 +787,7 @@ let grunt = Grunt::new(GruntConfig::<HostState> {
             },
             // any other crates scripts need
         ],
-        helpers_src:    Some(include_str!("helpers.rs").into()),
+        helpers_src:    [("src/helpers.rs".into(), include_str!("helpers.rs").into())].into_iter().collect(),
         compile_policy: CompilePolicy::default(),
     },
     wasi_policy: WasiPolicy::deny_all(),
@@ -780,7 +804,7 @@ When `grunt.prepare(source)` is called, the workspace already has:
 
 - Shared types (`my-app-types`): `User`, `DbError`, `UpdateUserRequest`, `UpdateUserResponse`,
   `GuestError` as native Rust types.
-- `grunt-sdk` crate: the `export!` macro and `declare_host_fns!`-generated stubs for
+- `grunt-sdk` crate: the `#[grunt::main]` attribute macro and `declare_host_fns!`-generated stubs for
   `fetch_user` and `save_user`.
 - `src/helpers.rs`: the `Db` ergonomic wrapper.
 - An empty `src/script.rs`, ready to receive the script source.
@@ -790,6 +814,7 @@ The script is written to `src/script.rs`. The LLM (or user) writes:
 ```rust
 use prelude::*;  // User, Db, UpdateUserRequest, UpdateUserResponse, GuestError
 
+#[grunt::main]
 fn execute(req: UpdateUserRequest) -> Result<UpdateUserResponse, GuestError> {
     let db = Db::connect();
     let mut user = db.fetch_user(req.user_id)?;
@@ -797,8 +822,6 @@ fn execute(req: UpdateUserRequest) -> Result<UpdateUserResponse, GuestError> {
     db.save_user(&user)?;
     Ok(UpdateUserResponse { updated_user: user })
 }
-
-grunt_sdk::export!(execute);
 ```
 
 No `unsafe`, no serde, no `async`. `db.fetch_user(42)` calls the generated stub, which encodes
@@ -859,7 +882,7 @@ Instantiation sequence (per call):
 workspace depend on this crate. Host and guest cannot disagree on struct layout, field names, or
 variant ordering — the Rust compiler enforces it on both sides at compile time.
 
-**2. Invisible serialization layer.** `declare_host_fns!` and `export!` hide all serde encode/
+**2. Invisible serialization layer.** `declare_host_fns!` and `#[grunt::main]` hide all serde encode/
 decode behind typed Rust function signatures. Scripts call `db.fetch_user(42)` and receive
 `Result<User, DbError>`. Host functions receive and return typed values. No serialization code
 appears anywhere the integrator or script author writes.
@@ -880,6 +903,20 @@ pub struct GruntConfig<S> {
     pub template:              TemplateSpec,
     pub wasi_policy:           WasiPolicy,
     pub host:                  Box<dyn HostApi<S>>,
+
+    /// Hard timeout per `execute()` call. Default: 30 s.
+    pub execution_timeout:     std::time::Duration,
+    /// Hard memory cap per execution (Wasm linear memory). Default: 256 MiB.
+    pub max_memory_bytes:      usize,
+    /// Maximum on-disk size of the artifact cache. Default: 512 MiB.
+    pub cache_max_bytes:       u64,
+    /// Optional TTL for artifact cache entries. Default: None (no TTL).
+    pub cache_ttl:             Option<std::time::Duration>,
+    /// Epoch tick interval; controls timeout granularity. Default: 10 ms.
+    pub epoch_interval:        std::time::Duration,
+    /// Skip the startup warmup build. Default: false.
+    /// Set to true in CI or test environments where cold-build latency is acceptable.
+    pub skip_warmup:           bool,
 }
 
 pub enum WorkspaceMode {
@@ -928,7 +965,17 @@ impl CompiledScript {
 }
 
 /// Stable identifier for a compiled script. Derived from the cache key hash.
-pub type ScriptId = [u8; 32];
+/// `Display` formats as full lowercase hex; `Debug` shows the first 8 hex characters
+/// (matches the metric label convention in the Observability section).
+pub struct ScriptId([u8; 32]);
+
+impl ScriptId {
+    pub fn as_bytes(&self) -> &[u8; 32] { &self.0 }
+    pub fn to_hex(&self) -> String { /* full hex */ }
+}
+
+impl std::fmt::Display for ScriptId { /* full lowercase hex */ }
+impl std::fmt::Debug   for ScriptId { /* first 8 hex chars  */ }
 
 pub struct CompileReport {
     pub schema_version: u32,
@@ -979,8 +1026,8 @@ pub enum GruntError {
     CompileError(CompileReport),
     /// Guest returned a structured error value (bincode-encoded; integrator decodes).
     GuestError(Vec<u8>),
-    /// Wasm trap (e.g. out-of-bounds, unreachable).
-    Trap(String),
+    /// Wasm trap (e.g. out-of-bounds, unreachable). Includes the trailing stderr from right before the trap.
+    Trap(String, String),
     /// Epoch deadline reached.
     Timeout,
     /// Host-side failure (linking, serialization, I/O).
@@ -1025,6 +1072,10 @@ let grunt = Grunt::new(GruntConfig::<MyHostState> {
     host: Box::new(MyHostApi::new()),
 }).await?;
 ```
+
+`Grunt` is `Send + Sync` and is designed to be shared across async tasks via `Arc<Grunt>`. The
+instance owns the Wasmtime `Engine`, compiled-module cache, workspace pool, and linker
+configuration; all are internally synchronized.
 
 ### Prepare and Execute Loop
 
@@ -1101,8 +1152,9 @@ end-to-end flow for a single `prepare()` call.
    - Preserve diagnostics by avoiding line-offset injection so rustc spans map directly to user
      source.
    - Validate required entrypoint signature before compile (static source check).
-   - Reject script-driven multi-file inclusion patterns (`mod foo;`, `#[path=...]`) via
-     pre-compilation static analysis on `src/script.rs`.
+   - Reject external `mod` declarations (i.e., `mod foo;` without an inline body) and
+     `#[path=...]` attributes on `mod` items to prevent multi-file inclusion. Inline module
+     bodies (`mod foo { ... }`) are permitted.
    - Block compile-time ambient-access macros (`include!`, `include_str!`, `include_bytes!`,
      `env!`, `option_env!`) by default via pre-compilation static analysis.
    - Enforce source policy (including "unsafe forbidden in script source" and banned
@@ -1128,6 +1180,7 @@ end-to-end flow for a single `prepare()` call.
 
 5. **Compile and Typecheck**
    - Run `cargo build --target wasm32-wasip1 --locked --frozen --offline --message-format=json`.
+   - Since the Grunt API is `async`, this subprocess must be spawned using `tokio::process::Command` (or an equivalent async subprocess spawner) rather than `std::process::Command` to avoid blocking the executor thread pool.
    - `rustc` natively fails fast after analysis if there are type errors, skipping LLVM codegen
      automatically. This provides the speed of `cargo check` on failure, without paying for
      double-parsing on success.
@@ -1236,7 +1289,8 @@ a repair prompt is application-specific and the integrator's responsibility.
 ### Runtime Errors
 
 - `timeout`
-- `trap` (with trap code/message)
+- `trap` (trap description string + trailing stderr captured immediately before the trap; for
+  `panic = abort` builds the stderr contains the file, line, and panic message)
 - `guest_error` (bincode bytes; integrator decodes to their concrete error type)
 - `host_error` (linking, decode/encode, I/O, and catchable host-function panics)
 - host panics with `panic = abort` terminate the process and cannot be surfaced as `GruntError`
@@ -1269,7 +1323,9 @@ Per-script builds:
 
 **Static analysis (pre-compilation):**
 
-- `mod foo;` and `#[path=...]` declarations are rejected to prevent multi-file inclusion.
+- External `mod` declarations (`mod foo;` without an inline body) and `#[path=...]` attributes
+  on `mod` items are rejected to prevent multi-file inclusion. Inline module bodies
+  (`mod foo { ... }`) are permitted.
 - `include!`, `include_str!`, `include_bytes!`, `env!`, and `option_env!` macros are blocked
   by default. `include!` is explicitly listed because it reads and includes a Rust source file
   (not just raw bytes), which could be used to inject arbitrary code from the host filesystem.
@@ -1362,9 +1418,6 @@ Use this as the working queue for the next iteration passes.
 
 ### ABI and SDK
 
-- [ ] **`declare_host_fns!` feasibility spike:** confirm the macro approach generates correct
-      Wasm imports and that Wasmtime's `func_wrap`/`func_wrap_async` handles the bincode
-      encode/decode correctly end-to-end.
 - [ ] **Artifact size benchmark:** measure a realistic `wasm32-wasip1` artifact with serde +
       bincode + shared types + script logic. If artifacts are consistently >3 MB, revisit whether
       a two-phase (base + logic) compile strategy is worth the complexity.
@@ -1386,10 +1439,6 @@ Use this as the working queue for the next iteration passes.
 
 ### API Design
 
-- [ ] **`helpers_src` multi-file support:** `helpers_src: Option<String>` is a single source
-      string. Real integrators may need multiple helper modules. Decide: support
-      `Vec<(filename, source)>`, require concatenation, or keep single-file with a documented
-      workaround.
 - [ ] **Typed-handle split rollout:** implement and document the decided
       `CompiledScript` + `PreparedScript<S, Req, Res>` API shape across examples and migration
       notes.
@@ -1413,7 +1462,34 @@ Use this as the working queue for the next iteration passes.
 - [ ] **Graceful shutdown / `Drop` behavior:** unspecified what happens when `Grunt` is dropped
       with active builds in flight. Define: does `Drop` wait for active builds, cancel them, or
       leave workspace copies dirty? The process lock and redb index both need clean-close
-      semantics.
+      semantics. The epoch-ticker background thread must also be joined or detached cleanly on
+      drop; a leaked ticker calling `engine.increment_epoch()` after the engine is gone is
+      undefined behavior.
+
+### API Design (continued)
+
+- [ ] **`prepare()` call coalescing:** multiple concurrent `prepare()` calls with the same source
+      hash (all cache misses) each spawn a separate Cargo invocation, wasting build slots. Decide
+      whether to coalesce in-flight compilations for identical cache keys so only one build runs
+      and the rest wait on it.
+- [ ] **`prepare()` async cancellation safety:** if the caller drops the `prepare()` future
+      mid-build, the behavior of the Cargo subprocess and workspace slot is unspecified. Define:
+      does the subprocess get killed, does the build detach and complete in the background, or is
+      the slot leaked until timeout?
+- [ ] **`GuestError` decoding ergonomics:** `GruntError::GuestError(Vec<u8>)` exposes the bincode
+      encoding as a user-visible detail — integrators must import and call `bincode::deserialize`
+      directly. Consider whether Grunt should provide a typed `GruntError<E>` (with `E` as a
+      config-level type parameter) so guest errors are decoded automatically.
+
+### Forge / Cache
+
+- [ ] **Workspace pool crash recovery:** if the process crashes during a workspace copy, the
+      destination directory may be partially copied. On startup, Grunt should validate pool slot
+      integrity (e.g., via a completion marker file) and discard incomplete slots.
+- [ ] **Cache clear partial failure:** if `Grunt::new` detects a stale `startup-revision` and
+      begins clearing the cache but fails partway (disk full, I/O error), subsequent startup may
+      encounter a mixed-state cache. Specify behavior: retry on next startup, fail fast with
+      actionable error, or proceed with best-effort recovery.
 
 ### Documentation
 
