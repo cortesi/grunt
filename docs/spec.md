@@ -73,8 +73,7 @@ To avoid clobbering artifacts, concurrent builds use:
 - **shared source workspace** (template) but
 - **distinct `target-dir`** subdirectories per build job: `root_dir/workspace/target/<job-id>/…`
 
-(Implementation note: the source tree is still a shared resource; see
-“Workspace isolation” below.)
+(Implementation note: the source tree is still a shared resource; see “Workspace isolation” below.)
 
 #### Workspace Isolation
 
@@ -203,6 +202,7 @@ Two pragmatic options (choose one; support both later):
 
 - Source writes are serialized behind a global lock in shared-workspace mode.
 - `PerJobCopy` remains the path to true parallel compilation.
+- Compilation is two-phase: run `cargo check` first, then `cargo build` only if check passes.
 - Execution uses Wasmtime with strict limits and deny-by-default WASI.
 - The ABI defaults to bytes-in/bytes-out (`execute(Vec<u8>) -> Vec<u8>`).
 - Base Component deduplication is optional and not required for MVP.
@@ -211,8 +211,8 @@ Two pragmatic options (choose one; support both later):
 
 ### Intent
 
-Reduce per-script duplication of “Rust tax” (std/panic/serde) by separating
-shared machinery from per-script logic.
+Reduce per-script duplication of “Rust tax” (std/panic/serde) by separating shared machinery from
+per-script logic.
 
 ### Proposed Mechanism (v2)
 
@@ -223,8 +223,8 @@ shared machinery from per-script logic.
 
 This is the highest-complexity part of the design:
 
-- Today, most Rust→Wasm builds produce self-contained artifacts. True “shared std” implies
-  some form of dynamic/shared linking or component-level composition that avoids duplication.
+- Today, most Rust→Wasm builds produce self-contained artifacts. True “shared std” implies some form
+  of dynamic/shared linking or component-level composition that avoids duplication.
 - The component model helps _composition_ but does not automatically eliminate code duplication
   without additional toolchain/linking strategy.
 
@@ -324,9 +324,9 @@ impl Script {
 3. **Cache lookup**
    - If hit: return `Script` referencing cached artifacts.
 
-4. **Typecheck fast path (optional but recommended)**
+4. **Typecheck phase (required)**
    - Run `cargo check --message-format=json`.
-   - If errors: return `CompileError` immediately.
+   - If errors: return `CompileError` immediately and skip build.
 
 5. **Build artifact**
    - Run `cargo build --message-format=json`.
@@ -438,8 +438,8 @@ Grunt should emit structured events and metrics:
 
 ### Main Risks and Ambiguities
 
-- **True parallel compilation** conflicts with “overwrite `src/lib.rs`” unless you
-  serialize source updates or copy per job.
+- **True parallel compilation** conflicts with “overwrite `src/lib.rs`” unless you serialize source
+  updates or copy per job.
 - **Base Component dedup** is a very cool idea, but likely the most time-expensive and
   toolchain-sensitive part. Treat it as optional until you have clear evidence it’s worth it.
 - **“Exact same memory layout”** is not what bincode gives you; bincode gives you _structural
@@ -450,20 +450,18 @@ Grunt should emit structured events and metrics:
 
 ## Near-Term Steps (High ROI)
 
-1. **Two-phase build:** `cargo check` for fast diagnostic iteration, then `cargo build` only on
-   success.
-2. **Workspace policy:** pin a curated dependency set; disallow arbitrary new crates in scripts
+1. **Workspace policy:** pin a curated dependency set; disallow arbitrary new crates in scripts
    (compile time and WASI compatibility both improve).
-3. **Source isolation toggle:** implement `PerJobCopy` early to make `max_concurrent_builds` real.
-4. **Schema/version discipline:** add an explicit `sdk_schema_version` into every payload and into
+2. **Source isolation toggle:** implement `PerJobCopy` early to make `max_concurrent_builds` real.
+3. **Schema/version discipline:** add an explicit `sdk_schema_version` into every payload and into
    the cache key.
-5. **Use wasmtime’s cache first:** integrate the built-in cache config as the MVP; keep the redb
+4. **Use wasmtime’s cache first:** integrate the built-in cache config as the MVP; keep the redb
    index as an optional upgrade if you need stricter invariants.
-6. **Default-deny WASI:** ship with “no preopens, no env” as the default and make capabilities
+5. **Default-deny WASI:** ship with “no preopens, no env” as the default and make capabilities
    explicit.
-7. **Ergonomic error JSON:** normalize compiler messages into a stable schema with code frames; LLMs
+6. **Ergonomic error JSON:** normalize compiler messages into a stable schema with code frames; LLMs
    love consistent structure.
-8. **One blessed export:** start with a single `execute` entrypoint and only later add multi-export
+7. **One blessed export:** start with a single `execute` entrypoint and only later add multi-export
    support.
 
 ## Roadmap
@@ -471,7 +469,7 @@ Grunt should emit structured events and metrics:
 ### MVP (Ship First)
 
 - Persistent workspace.
-- `prepare()` with cache key + optional `cargo check` fast path.
+- `prepare()` with cache key + required two-phase `cargo check` → `cargo build` flow.
 - JSON diagnostics → `CompileReport`.
 - Wasmtime execution with memory cap + epoch timeout.
 - `grunt-sdk` with bytes-in/bytes-out ABI.
@@ -497,8 +495,8 @@ Use this as the working queue for the next iteration passes.
 
 - [ ] **Threat model clarity:** are we protecting against _buggy/hallucinated_ code only, or also
       partially/maliciously adversarial code? What guarantees are in-scope?
-- [ ] **Determinism goal:** do we care about deterministic results (same input → same
-      output) across runs/machines, or only bounded execution?
+- [ ] **Determinism goal:** do we care about deterministic results (same input → same output) across
+      runs/machines, or only bounded execution?
 - [ ] **Guest dependency policy:** can scripts import arbitrary crates, or must they stay within a
       curated allowlist? How is that enforced?
 - [ ] **Per-script vs global policy:** which knobs are global (configured at `Grunt::new`) vs set
@@ -514,8 +512,6 @@ Use this as the working queue for the next iteration passes.
       toolchain? How do we record versions in cache keys?
 - [ ] **Target/linker setup:** exact commands and config for `wasm32-wasip2` + component generation.
       Is `wasm-component-ld` sufficient, or do we need additional steps/tools?
-- [ ] **Two-phase build contract:** do we always run `cargo check` first, or make it conditional
-      (e.g., cache miss only)?
 - [ ] **Compiler flag policy:** which flags are required (panic=abort, opt-level, lto, debuginfo),
       and what’s the default profile?
 - [ ] **Unsafe policy:** do we enforce `#![forbid(unsafe_code)]`? If not, what’s the story for
