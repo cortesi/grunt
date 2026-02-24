@@ -97,7 +97,13 @@ impl FixedWorkspacePool {
                 slot_id
             };
             let slot_path = self.inner.slots_root.join(slot_id.to_string());
-            initialize_slot(&self.inner.template_dir, &slot_path)?;
+            let template_dir = self.inner.template_dir.clone();
+            let slot_path_clone = slot_path.clone();
+            tokio::task::spawn_blocking(move || initialize_slot(&template_dir, &slot_path_clone))
+                .await
+                .map_err(|err| {
+                    GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}"))
+                })??;
             slot_path
         };
 

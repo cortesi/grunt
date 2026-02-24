@@ -29,27 +29,30 @@ impl ComponentCache {
         self.inner.lock().expect("cache lock").get(key).cloned()
     }
 
-    /// Load a component from cache or create it from bytes.
-    pub fn get_or_insert(
+    /// Load a component from cache or create it from bytes asynchronously.
+    pub async fn get_or_insert_async(
         &self,
         key: [u8; 32],
-        engine: &Engine,
-        bytes: &[u8],
+        engine: Engine,
+        bytes: Vec<u8>,
     ) -> Result<Arc<Component>, GruntError> {
         if let Some(existing) = self.inner.lock().expect("cache lock").get(&key) {
             return Ok(existing.clone());
         }
 
-        let component = Arc::new(Component::new(engine, bytes).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("failed to deserialize component: {err}"))
-        })?);
-
-        self.inner
-            .lock()
-            .expect("cache lock")
-            .insert(key, component.clone());
-
-        Ok(component)
+        let inner = self.inner.clone();
+        tokio::task::spawn_blocking(move || {
+            let component = Arc::new(Component::new(&engine, &bytes).map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("failed to deserialize component: {err}"))
+            })?);
+            inner
+                .lock()
+                .expect("cache lock")
+                .insert(key, component.clone());
+            Ok(component)
+        })
+        .await
+        .map_err(|err| GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}")))?
     }
 
     /// Drop one component from in-memory cache.

@@ -42,13 +42,22 @@ where
     let component = if let Some(c) = component_cache.get(&script_id) {
         c
     } else {
-        let Some((component_bytes, _warnings)) = artifact_cache.lookup(script_id)? else {
+        let cache = artifact_cache.clone();
+        let lookup_result = tokio::task::spawn_blocking(move || cache.lookup(script_id))
+            .await
+            .map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}"))
+            })?;
+
+        let Some((component_bytes, _warnings)) = lookup_result? else {
             return Err(GruntError::HostError(anyhow::anyhow!(
                 "artifact not found for script {}",
                 hex::encode(script_id)
             )));
         };
-        component_cache.get_or_insert(script_id, engine_runtime.engine(), &component_bytes)?
+        component_cache
+            .get_or_insert_async(script_id, engine_runtime.engine().clone(), component_bytes)
+            .await?
     };
 
     let mut store = build_store(

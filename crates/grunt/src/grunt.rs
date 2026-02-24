@@ -276,7 +276,15 @@ impl<S: Send + Sync + 'static> Grunt<S> {
 
         let cache_key = compute_cache_key(&source, self.runtime.revision);
 
-        if let Some((component_bytes, warnings)) = self.runtime.cache.lookup(cache_key)? {
+        let cache = self.runtime.cache.clone();
+        let cache_key_clone = cache_key;
+        let lookup_result = tokio::task::spawn_blocking(move || cache.lookup(cache_key_clone))
+            .await
+            .map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}"))
+            })?;
+
+        if let Some((component_bytes, warnings)) = lookup_result? {
             let component_hash: [u8; 32] = Sha256::digest(&component_bytes).into();
             tracing::info!(
                 phase = "lookup",
@@ -309,7 +317,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             &self.runtime.build_target_dir,
             &self.runtime.config.template.compile_policy,
             &self.runtime.toolchain,
-            self.runtime.engine.engine(),
+            self.runtime.engine.engine().clone(),
         )
         .await
         {
@@ -328,12 +336,21 @@ impl<S: Send + Sync + 'static> Grunt<S> {
 
         let component_hash: [u8; 32] = Sha256::digest(&compile_output.component).into();
 
-        self.runtime.cache.store(
-            cache_key,
-            self.runtime.revision,
-            &compile_output.component,
-            &compile_output.warnings,
-        )?;
+        let cache = self.runtime.cache.clone();
+        let cache_key_clone = cache_key;
+        let revision = self.runtime.revision;
+        let warnings_clone = compile_output.warnings.clone();
+        tokio::task::spawn_blocking(move || {
+            cache.store(
+                cache_key_clone,
+                revision,
+                &compile_output.component,
+                &warnings_clone,
+            )
+        })
+        .await
+        .map_err(|err| GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}")))?
+        ?;
 
         tracing::info!(
             phase = "build",
@@ -507,14 +524,16 @@ fn spawn_gc_task<S: Send + Sync + 'static>(
     runtime: Arc<RuntimeState<S>>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        cleanup_stale_revisions(&runtime).ok();
+        let rt = runtime.clone();
+        let _ = tokio::task::spawn_blocking(move || cleanup_stale_revisions(&rt)).await;
 
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             interval.tick().await;
-            cleanup_stale_revisions(&runtime).ok();
+            let rt = runtime.clone();
+            let _ = tokio::task::spawn_blocking(move || cleanup_stale_revisions(&rt)).await;
         }
     })
 }

@@ -25,7 +25,7 @@ pub async fn compile_workspace(
     target_dir: &Path,
     policy: &CompilePolicy,
     toolchain: &ToolchainInfo,
-    engine: &Engine,
+    engine: Engine,
 ) -> Result<CompileOutput, GruntError> {
     let mut command = Command::new("cargo");
     command
@@ -69,7 +69,15 @@ pub async fn compile_workspace(
         )));
     }
 
-    if Component::new(engine, &bytes).is_err() {
+    let bytes_clone = bytes.clone();
+    let is_valid =
+        tokio::task::spawn_blocking(move || Component::new(&engine, &bytes_clone).is_ok())
+            .await
+            .map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}"))
+            })?;
+
+    if !is_valid {
         return Err(GruntError::HostError(anyhow::anyhow!(
             "compiled artifact did not match expected world shape"
         )));
