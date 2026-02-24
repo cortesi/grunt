@@ -22,6 +22,7 @@ pub struct CompileOutput {
 /// Compile the script in a workspace slot.
 pub async fn compile_workspace(
     slot_dir: &Path,
+    target_dir: &Path,
     policy: &CompilePolicy,
     toolchain: &ToolchainInfo,
     engine: &Engine,
@@ -33,6 +34,7 @@ pub async fn compile_workspace(
         .arg("wasm32-wasip2")
         .arg("--frozen")
         .arg("--message-format=json")
+        .env("CARGO_TARGET_DIR", target_dir)
         .current_dir(slot_dir)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -49,7 +51,9 @@ pub async fn compile_workspace(
         return Err(GruntError::CompileError(report));
     }
 
-    let wasm_path = slot_dir.join("target/wasm32-wasip2/debug/grunt_script.wasm");
+    let wasm_path = parsed
+        .artifact_path
+        .unwrap_or_else(|| slot_dir.join("target/wasm32-wasip2/debug/grunt_script.wasm"));
     let bytes = tokio::fs::read(&wasm_path).await.map_err(|err| {
         GruntError::HostError(anyhow::anyhow!(
             "compiled artifact missing at {}: {err}",

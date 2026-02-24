@@ -1,5 +1,7 @@
 //! rustc diagnostic parsing.
 
+use std::path::PathBuf;
+
 use cargo_metadata::diagnostic::DiagnosticLevel as CargoDiagnosticLevel;
 use cargo_metadata::{CompilerMessage, Message};
 
@@ -13,6 +15,8 @@ use crate::error::{
 pub struct ParsedDiagnostics {
     /// Compiler warnings extracted from build messages.
     pub warnings: Vec<Diagnostic>,
+    /// Path to compiled wasm artifact, when present.
+    pub artifact_path: Option<PathBuf>,
     /// Compile report when build failed.
     pub report: Option<CompileReport>,
 }
@@ -25,6 +29,7 @@ pub fn parse(
     success: bool,
 ) -> ParsedDiagnostics {
     let mut diagnostics = Vec::new();
+    let mut artifact_path = None;
     let mut build_success = success;
 
     for message in Message::parse_stream(stdout.as_bytes()) {
@@ -35,6 +40,15 @@ pub fn parse(
         match message {
             Message::CompilerMessage(CompilerMessage { message, .. }) => {
                 diagnostics.push(convert_diagnostic(message));
+            }
+            Message::CompilerArtifact(artifact) => {
+                if let Some(path) = artifact
+                    .filenames
+                    .iter()
+                    .find(|path| path.extension().is_some_and(|ext| ext == "wasm"))
+                {
+                    artifact_path = Some(path.as_std_path().to_path_buf());
+                }
             }
             Message::BuildFinished(result) => {
                 build_success = result.success;
@@ -78,7 +92,11 @@ pub fn parse(
         .filter(|d| matches!(d.level, DiagnosticLevel::Warning))
         .collect();
 
-    ParsedDiagnostics { warnings, report }
+    ParsedDiagnostics {
+        warnings,
+        artifact_path,
+        report,
+    }
 }
 
 fn convert_diagnostic(message: cargo_metadata::diagnostic::Diagnostic) -> Diagnostic {

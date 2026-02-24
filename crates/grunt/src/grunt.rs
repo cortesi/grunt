@@ -2,7 +2,7 @@
 
 use std::fmt::{Debug, Display, Formatter};
 use std::fs::{self, File, OpenOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -43,6 +43,7 @@ struct RuntimeState<S> {
     config: Arc<GruntConfig<S>>,
     revision: [u8; 32],
     revision_hex: String,
+    build_target_dir: PathBuf,
     toolchain: ToolchainInfo,
     pool: WorkspacePoolState,
     cache: Arc<ArtifactCache>,
@@ -181,6 +182,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
 
         let revision = revision::compute(&config, &toolchain.rustc)?;
         let revision_hex = revision::to_hex(&revision);
+        let build_target_dir = build_target_dir(&config, &revision_hex)?;
 
         let template_dir = config.root_dir.join("workspace/template");
         let startup_marker = config.root_dir.join("cache/startup-revision");
@@ -235,6 +237,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             config: config.clone(),
             revision,
             revision_hex,
+            build_target_dir,
             toolchain,
             pool,
             cache: cache.clone(),
@@ -300,6 +303,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
 
         let compile_output = match compile_workspace(
             slot.path(),
+            &self.runtime.build_target_dir,
             &self.runtime.config.template.compile_policy,
             &self.runtime.toolchain,
             self.runtime.engine.engine(),
@@ -428,6 +432,23 @@ async fn check_toolchain() -> Result<ToolchainInfo, GruntError> {
     }
 
     Ok(ToolchainInfo { rustc, cargo })
+}
+
+fn build_target_dir<S>(config: &GruntConfig<S>, revision_hex: &str) -> Result<PathBuf, GruntError> {
+    let target_dir = match config.workspace_mode {
+        WorkspaceMode::FixedPool => std::env::temp_dir()
+            .join("grunt")
+            .join("cargo-target")
+            .join(revision_hex),
+        WorkspaceMode::SharedSource => config.root_dir.join("workspace/target"),
+    };
+    fs::create_dir_all(&target_dir).map_err(|err| {
+        GruntError::HostError(anyhow::anyhow!(
+            "failed to create cargo target dir {}: {err}",
+            target_dir.display()
+        ))
+    })?;
+    Ok(target_dir)
 }
 
 async fn cargo_fetch(template_dir: &Path) -> Result<(), GruntError> {

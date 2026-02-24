@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::error::GruntError;
@@ -182,6 +183,8 @@ fn initialize_slot(template_dir: &Path, slot_path: &Path) -> Result<(), GruntErr
         )));
     }
 
+    write_slot_lib_name(slot_path)?;
+
     fs::write(slot_path.join(SLOT_MARKER), b"ready").map_err(|err| {
         GruntError::HostError(anyhow::anyhow!("failed to mark slot ready: {err}"))
     })?;
@@ -217,6 +220,39 @@ fn copy_dir_all(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn write_slot_lib_name(slot_path: &Path) -> Result<(), GruntError> {
+    let manifest_path = slot_path.join("Cargo.toml");
+    let manifest = fs::read_to_string(&manifest_path).map_err(|err| {
+        GruntError::HostError(anyhow::anyhow!(
+            "failed to read slot manifest {}: {err}",
+            manifest_path.display()
+        ))
+    })?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(slot_path.to_string_lossy().as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    let lib_name = format!("grunt_script_{}", hex::encode(&digest[..6]));
+
+    let needle = "[lib]\ncrate-type = [\"cdylib\"]";
+    let replacement = format!("[lib]\nname = \"{lib_name}\"\ncrate-type = [\"cdylib\"]");
+    let updated = manifest.replacen(needle, &replacement, 1);
+
+    if updated == manifest {
+        return Err(GruntError::HostError(anyhow::anyhow!(
+            "failed to locate [lib] section in {}",
+            manifest_path.display()
+        )));
+    }
+
+    fs::write(&manifest_path, updated).map_err(|err| {
+        GruntError::HostError(anyhow::anyhow!(
+            "failed to update slot manifest {}: {err}",
+            manifest_path.display()
+        ))
+    })
+}
+
 fn scrub_slot(path: &Path) {
     let script_path = path.join("src/script.rs");
     let _ = fs::remove_file(&script_path);
@@ -242,6 +278,11 @@ mod tests {
         let tmp = tempdir().expect("tempdir");
         let template = tmp.path().join("workspace/template");
         fs::create_dir_all(template.join("src")).expect("create src");
+        fs::write(
+            template.join("Cargo.toml"),
+            "[package]\nname = \"grunt-script\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n",
+        )
+        .expect("write cargo");
         fs::write(template.join("src/script.rs"), "fn execute() {}\n").expect("write script");
 
         let pool = FixedWorkspacePool::new(tmp.path(), &template, "rev", 2).expect("pool");
@@ -249,6 +290,14 @@ mod tests {
         let slot_b = pool.acquire().await.expect("slot b");
 
         assert_ne!(slot_a.path(), slot_b.path());
+        let first_manifest =
+            fs::read_to_string(slot_a.path().join("Cargo.toml")).expect("read slot a manifest");
+        let second_manifest =
+            fs::read_to_string(slot_b.path().join("Cargo.toml")).expect("read slot b manifest");
+        assert!(first_manifest.contains("name = \"grunt_script_"));
+        assert!(second_manifest.contains("name = \"grunt_script_"));
+        assert_ne!(first_manifest, second_manifest);
+
         let slot_path = slot_a.path().to_path_buf();
         drop(slot_a);
         assert!(slot_path.join("src/script.rs").exists());
