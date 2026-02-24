@@ -127,29 +127,27 @@ Grunt caps concurrent builds at `max_concurrent_builds` via a semaphore. Each jo
 isolated source directory and `target-dir`, enabling real parallelism rather than queued source
 rewrites.
 
-**PerJobCopyPool** (default): pool of isolated workspace copies keyed by `template-revision`.
+**FixedWorkspacePool** (default): fixed pool of exactly `max_concurrent_builds` isolated workspace copies keyed by `template-revision`.
 
 ```text
 root_dir/workspace/template/          # immutable template
-root_dir/workspace/pool/<rev>/<slot>/ # per-job copies
+root_dir/workspace/pool/<rev>/<slot>/ # per-job copies (0 to N-1)
 ```
 
 Acquire:
 
 1. Reuse an idle slot for the current `template-revision` if one exists.
-2. If none is idle and active jobs are below `max_concurrent_builds`, copy the template once.
+2. If none is idle and active jobs are below `max_concurrent_builds`, allocate a new slot by copying the template once.
 3. If concurrency is saturated, wait for a slot to be released.
 
 Release:
 
 - Scrub mutable source files (`src/script.rs`, temporary generated files).
 - Retain incremental artifacts in the slot's `target-dir` for warm rebuilds.
-- Evict LRU idle slots above `retain_copies`; active slots are never evicted.
 
 For one `template-revision`, total slot count is bounded by `max_concurrent_builds`; slots simply
-move between active and idle states. `retain_copies` controls how many idle slots are kept after
-load subsides. `retain_copies` defaults to `max_concurrent_builds` to preserve warm artifacts
-between bursts.
+move between active and idle states. Workspaces are not evicted after creation, ensuring warm artifacts
+are preserved for future builds.
 
 **SharedSource** (fallback): single source tree with a global lock, for debug workflows where
 parallel builds are not needed.
@@ -176,8 +174,10 @@ Each execution gets a dedicated `Store` with:
 - Hard timeout via epoch-based interruption (`execution_timeout`). Grunt enables epoch
   interruption, sets a per-`Store` epoch deadline, and runs a background ticker thread that calls
   `engine.increment_epoch()` every `epoch_interval`. Integrators configure `epoch_interval`, but
-  Grunt owns ticker lifecycle and must join the thread on `Drop` (see
-  [Open Questions](#open-questions-checklist)).
+  Grunt owns ticker lifecycle and must join the thread on `Drop`. A single `Grunt` instance is
+  intended to be a singleton shared via `Arc` across the application, so a single background
+  thread per instance is acceptable and keeps the engine encapsulated.
+
 - Optional fuel metering (deferred in MVP; not exposed in `GruntConfig` yet).
 - Bounded table/instance/memory counts.
 
@@ -299,27 +299,29 @@ integration boundary. Host and guest still share Rust type definitions for the b
 
 #### Codex Interface (Codec Boundary)
 
-All wire encoding/decoding is localized to one module. `wincode` is only referenced inside this
+All wire encoding/decoding is localized to one module. `postcard` is only referenced inside this
 boundary.
-Codec decision: `wincode` for MVP.
+Codec decision: `postcard` is specifically designed for `no_std`/Wasm environments,
+produces extremely tiny binaries, and is very fast, making it the perfect fit for Wasm component
+size and performance.
 
 ```rust
 pub mod codex {
     pub type Bytes = Vec<u8>;
-    pub type Error = wincode::error::Error;
+    pub type Error = postcard::Error;
 
     pub fn encode<T: serde::Serialize>(value: &T) -> Result<Bytes, Error> {
-        /* delegates to wincode */
+        /* delegates to postcard */
     }
 
     pub fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
-        /* delegates to wincode */
+        /* delegates to postcard */
     }
 }
 ```
 
 `grunt-guest`, `grunt`, and `GruntError::as_guest_error` call `codex::{encode, decode}`
-and do not depend directly on `wincode` APIs.
+and do not depend directly on `postcard` APIs.
 
 #### `grunt-guest` (guest crate)
 
@@ -410,8 +412,7 @@ Internally, Grunt uses `wasmtime::component::Linker<S>` and bindings generated w
 
 | Concern                               | Default                                                                      |
 | ------------------------------------- | ---------------------------------------------------------------------------- |
-| Workspace isolation                   | `WorkspaceMode::PerJobCopyPool`                                              |
-| Pool slot retention                   | `retain_copies = max_concurrent_builds`                                      |
+| Workspace isolation                   | `WorkspaceMode::FixedPool`                                                   |
 | Template updates                      | host restart only; no hot mutation                                           |
 | Cache invalidation on template change | revision-scoped; stale revisions excluded immediately and GC'd automatically |
 | Compilation                           | single-phase: `cargo build --target wasm32-wasip2`                           |
@@ -420,7 +421,7 @@ Internally, Grunt uses `wasmtime::component::Linker<S>` and bindings generated w
 | Compiler profile                      | `opt-level = 1`, `lto = off`, `debuginfo = 1`                                |
 | Performance tuning                    | one global mode toggle (balanced vs max-perf); no per-script tuning          |
 | ABI                                   | `wasm32-wasip2` component; internal WIT world hidden by `grunt-guest`        |
-| Wire codec                            | `wincode`, accessed only through the `codex` module                          |
+| Wire codec                            | `postcard`, accessed only through the `codex` module                         |
 | WASI                                  | deny-all by default                                                          |
 | Guest entrypoint                      | `#[grunt_guest::main]` attribute macro                                       |
 | Wasmtime native cache                 | enabled at `root_dir/cache/wasmtime/`                                        |
@@ -478,11 +479,8 @@ pub struct GruntConfig<S> {
 pub enum WorkspaceMode {
     /// Single source tree with a global lock. For debug workflows only.
     SharedSource,
-    /// Isolated per-job source trees from a bounded pool. Default.
-    PerJobCopyPool {
-        /// Idle slots to retain per template-revision. Default: max_concurrent_builds.
-        retain_copies: usize,
-    },
+    /// Isolated per-job source trees from a bounded, fixed-size pool. Default.
+    FixedPool,
 }
 
 /// Curated template configuration. Scripts can replace src/script.rs but cannot
@@ -861,7 +859,7 @@ impl HostApi<HostState> for DbHostImpl {
 let grunt = Grunt::new(GruntConfig::<HostState> {
     root_dir:              PathBuf::from("./grunt_data"),
     max_concurrent_builds: 4,
-    workspace_mode:        WorkspaceMode::PerJobCopyPool { retain_copies: 4 },
+    workspace_mode:        WorkspaceMode::FixedPool,
     template: TemplateSpec {
         dependencies: vec![
             Dependency {
@@ -903,7 +901,7 @@ fn execute(req: UpdateUserRequest) -> Result<UpdateUserResponse, GuestError> {
 ```
 
 No `unsafe`, no serde, no `async`. `db.fetch_user(42)` calls the generated stub, which encodes
-the argument with `codex` (wincode-backed), calls the internal WIT host dispatch import, and
+the argument with `codex` (postcard-backed), calls the internal WIT host dispatch import, and
 decodes the return to `Result<User, DbError>`.
 
 `cargo build` validates and compiles in one pass. Type errors stop before final codegen and are
@@ -1005,7 +1003,6 @@ A single `prepare()` call flows through these stages:
 
 7. **Release workspace slot**
    - Scrub mutable source files; return slot to pool.
-   - Evict LRU idle slots above `retain_copies`.
 
 ## Execution Pipeline
 
@@ -1181,5 +1178,5 @@ log entries without high-cardinality label explosion).
 ## Open Questions Checklist
 
 - [ ] **Artifact size benchmark:** measure a realistic `wasm32-wasip2` component with serde +
-      wincode + shared types + script logic. If artifacts are consistently >3 MB, revisit whether
+      postcard + shared types + script logic. If artifacts are consistently >3 MB, revisit whether
       a two-phase (base + logic) compile strategy is worth the complexity.
