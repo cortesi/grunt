@@ -3,7 +3,8 @@
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use crate::error::GruntError;
 #[derive(Debug)]
 pub struct EngineRuntime {
     engine: Engine,
-    stop: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
     epoch_counter: Arc<AtomicU64>,
     ticker: Option<thread::JoinHandle<()>>,
 }
@@ -51,7 +52,7 @@ impl EngineRuntime {
         let engine = Engine::new(&config)
             .map_err(|err| GruntError::HostError(anyhow::anyhow!("engine init failed: {err}")))?;
 
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let epoch_counter = Arc::new(AtomicU64::new(0));
 
         let thread_engine = engine.clone();
@@ -60,10 +61,15 @@ impl EngineRuntime {
         let ticker = thread::Builder::new()
             .name("grunt-epoch-ticker".to_owned())
             .spawn(move || {
-                while !thread_stop.load(Ordering::Relaxed) {
-                    thread_engine.increment_epoch();
-                    thread_counter.fetch_add(1, Ordering::Relaxed);
-                    thread::sleep(epoch_interval);
+                let (lock, cvar) = &*thread_stop;
+                let mut stop_flag = lock.lock().unwrap();
+                while !*stop_flag {
+                    let result = cvar.wait_timeout(stop_flag, epoch_interval).unwrap();
+                    stop_flag = result.0;
+                    if result.1.timed_out() {
+                        thread_engine.increment_epoch();
+                        thread_counter.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             })
             .map_err(|err| {
@@ -91,7 +97,13 @@ impl EngineRuntime {
 
 impl Drop for EngineRuntime {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        {
+            let (lock, cvar) = &*self.stop;
+            if let Ok(mut stop_flag) = lock.lock() {
+                *stop_flag = true;
+                cvar.notify_one();
+            }
+        }
         if let Some(join) = self.ticker.take() {
             let _ = join.join();
         }
