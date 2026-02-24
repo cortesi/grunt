@@ -102,15 +102,25 @@ pub struct TemplateSpec {
 }
 pub struct Dependency {
     pub name:     String,
-    pub version:  String,           // semver requirement
-    pub source:   DependencySource, // crates.io, git, path
+    pub version:  String,           // semver requirement; ignored for path/git sources
+    pub source:   DependencySource,
     pub features: Vec<String>,
 }
+pub enum DependencySource {
+    CratesIo,
+    Git { url: String, rev: Option<String> },
+    Path { path: PathBuf },
+}
 pub struct CompilePolicy {
-    pub forbid_unsafe:    bool,
-    pub panic_abort:      bool,
-    pub threads_disabled: bool,
-    pub banned_macros:    Vec<String>,
+    pub forbid_unsafe:    bool,         // default: true
+    pub panic_abort:      bool,         // default: true
+    pub threads_disabled: bool,         // default: true
+    pub banned_macros:    Vec<String>,  // default: []
+}
+impl Default for CompilePolicy {
+    fn default() -> Self {
+        Self { forbid_unsafe: true, panic_abort: true, threads_disabled: true, banned_macros: vec![] }
+    }
 }
 ```
 
@@ -126,15 +136,22 @@ Untrusted script input:
 - script body source written to `src/script.rs`
 - no control over dependencies, features, manifest fields, or build scripts
 
+Startup Initialization:
+
+- When `Grunt::new` creates or validates the template workspace, it performs an initial
+  `cargo fetch` (and optionally a dummy build) to populate the local Cargo cache.
+- Subsequent per-script builds run with `--offline`, which prevents Cargo from performing
+  dependency-network access during script compilation.
+
 Build execution defaults:
 
 - Grunt uses the system-installed Rust toolchain. No toolchain management in-library.
 - On startup, Grunt validates that `rustc`, `cargo`, and the `wasm32-wasip1` target are available.
   Preflight failure returns actionable setup errors from `Grunt::new`.
-- Per-script compilation is two-phase:
-  - `cargo check --target wasm32-wasip1 --locked --frozen --offline --message-format=json`
-  - if check succeeds, run
-    `cargo build --target wasm32-wasip1 --locked --frozen --offline --message-format=json`
+- Per-script compilation is single-phase:
+  - `cargo build --target wasm32-wasip1 --locked --frozen --offline --message-format=json`
+  - _Rationale:_ compile failures stop before final codegen, so running `cargo check` separately
+    usually duplicates front-end work and adds process overhead on successful builds.
 - Dependency resolution happens during template creation, not per script.
 - Template regeneration happens only on process startup/restart.
 
@@ -234,6 +251,14 @@ Retention policy:
 - evict least-recently-used idle slots above `N`
 - active slots are never evicted
 
+The maximum total slot count is `max_concurrent_builds` (active) + `retain_copies` (idle). During
+a burst, up to `max_concurrent_builds` slots can exist simultaneously regardless of
+`retain_copies`; after the burst subsides the idle pool is trimmed back to `retain_copies`.
+
+`retain_copies` defaults to `max_concurrent_builds`. Incremental artifacts in the slot's
+`target-dir` are the primary source of warm-build speedup; trimming the idle pool below the
+concurrency limit would discard them between bursts and defeat the purpose of the pool.
+
 Invalidation and cache busting:
 
 - template updates are only supported on host restart (no hot template mutation)
@@ -264,6 +289,11 @@ Each script runs in a dedicated `Store` with:
 - **epoch-based interruption** (hard timeout)
 - optional **fuel** metering (if configured)
 - bounded **table** / **instances** / **memories** via a store limiter
+
+Epoch-based interruption requires a background thread that periodically calls
+`engine.increment_epoch()`. Grunt manages this thread internally; integrators do not need to set
+it up. The epoch interval (and thus timeout granularity) defaults to 10 ms and is configurable
+via `GruntConfig`.
 
 Execution outcomes are classified into:
 
@@ -332,7 +362,13 @@ Cache policy supports:
 - LRU eviction
 - optional TTL
 
-In-flight safety: a `Script` holds a reference-counted `wasmtime::Module`. Evicting a cache entry
+Default limits: 512 MiB max artifact cache size, no TTL. Wasm artifacts for typical scripts are
+1–5 MiB each, so 512 MiB holds roughly 100–500 unique compiled scripts — ample for most
+workloads. Both limits are configurable via `GruntConfig` fields (`cache_max_bytes`,
+`cache_ttl: Option<Duration>`).
+
+In-flight safety: a `CompiledScript` holds a reference-counted `wasmtime::Module`. Evicting a
+cache entry
 removes the on-disk artifact but does not affect any `Module` already loaded into memory.
 Concurrent `execute` calls on an evicted script continue safely to completion. No explicit "pin"
 API is needed for MVP.
@@ -346,7 +382,7 @@ root_dir/
   grunt.lock                    # exclusive process lock (see below)
   cache/
     startup-revision            # current template-revision marker
-    index.redb                  # primary artifact cache index (KV: cache-key → metadata)
+    index.redb                  # primary artifact cache index (KV: cache-key → metadata + warnings)
     artifacts/<hash-prefix>/    # wasm binaries, keyed by cache-key hash
     wasmtime/                   # Wasmtime native-compilation cache
   workspace/
@@ -401,8 +437,10 @@ Rust results.
 Decode failures follow the call direction: if the host cannot decode the guest's return bytes
 (e.g. a schema mismatch not caught by `template-revision`), the result is `GruntError::HostError`.
 If the guest cannot decode the incoming request bytes, it panics → `GruntError::Trap`. In
-practice, `template-revision` invalidation ensures host and guest are always compiled against the
-same type definitions, so decode failures indicate a Grunt bug, not normal operation.
+practice, `template-revision` invalidation prevents most schema drift between host and guest.
+Decode failures can still occur if callers bind incorrect `Req`/`Res` types when constructing a
+`PreparedScript` from a `CompiledScript`; those are integration errors and should be surfaced with
+actionable messages.
 
 #### Shared Types
 
@@ -463,6 +501,15 @@ impl Db {
 `declare_host_fns!` generates `extern` Wasm import declarations with serde encode/decode. The
 resulting `Db` struct is the ergonomic API scripts use; the encoding is invisible.
 
+Reference types in `declare_host_fns!` declarations (e.g. `user: &User`) are convenience syntax
+only. At the Wasm ABI boundary all arguments are serialized by value; the macro expands `&T` to
+an owned `T` for the wire encoding. The host always receives an owned value regardless of whether
+the guest declaration uses a reference.
+
+`&T` syntax is retained in `declare_host_fns!` for ergonomic symmetry with normal Rust function
+signatures. The macro's documentation notes that all arguments are passed by value over the wire;
+`&T` in a declaration is sugar only and does not reduce serialization cost.
+
 **Host side:**
 
 ```rust
@@ -501,7 +548,17 @@ impl HostApi<MyHostState> for DbHostImpl {
 
 `register_host_fn!` detects whether the closure returns a future and uses `func_wrap_async` or
 `func_wrap` accordingly. Wasmtime is configured in async mode for all `Grunt` instances (required
-for `Script::execute` to be `async`), so both variants are always available.
+for `PreparedScript::execute` to be `async`), so both variants are always available.
+
+Host function panics are treated as host bugs and must be covered by integration tests.
+When panic unwinding is enabled and the panic is catchable, Grunt surfaces host-function panics as
+`GruntError::HostError`. Hosts built with `panic = abort` terminate the process on panic; this mode
+is unsupported when in-process panic isolation is required.
+
+Because Wasmtime's async support uses fiber-based stack switching, guest scripts can call async
+host functions from normal synchronous guest code (for example: `db.fetch_user(42)?`). When the
+host future yields, Wasmtime suspends guest execution and resumes it when ready. No guest-side
+executor is required.
 
 #### SDK Crate (`grunt-sdk`)
 
@@ -535,6 +592,16 @@ fn execute(req: UpdateUserRequest) -> Result<UpdateUserResponse, GuestError> {
 grunt_sdk::export!(execute);
 ```
 
+`export!` supports three function forms, all valid:
+
+```rust
+fn execute(req: Req) -> Result<Res, Err>   // standard: typed request and response
+fn execute()         -> Result<Res, Err>   // no input; useful for query-only scripts
+fn execute(req: Req)                       // fire-and-forget; maps to Result<(), ()> internally
+```
+
+Empty inputs and outputs map to the `()` unit type for serialization purposes.
+
 No serialization code, no `unsafe` in script code, and no `async`. The encode/decode is entirely
 inside `grunt-sdk`.
 
@@ -555,7 +622,7 @@ value. The error shape is fully integrator-controlled; Grunt imposes no mandator
 | Pool slot retention                   | `retain_copies = N` per template revision                            |
 | Template updates                      | host restart only                                                    |
 | Cache invalidation on template change | full clear before serving requests                                   |
-| Compilation                           | two-phase: `cargo check` then `cargo build`                          |
+| Compilation                           | single-phase: `cargo build`                                          |
 | Toolchain                             | system-installed; preflight on `Grunt::new`                          |
 | Hardening                             | unsafe forbidden in script source, `panic = abort`, threads disabled |
 | Compiler profile                      | `opt-level = 1`, `lto = off`, `debuginfo = 1`                        |
@@ -688,7 +755,12 @@ let grunt = Grunt::new(GruntConfig::<HostState> {
     workspace_mode:        WorkspaceMode::PerJobCopyPool { retain_copies: 4 },
     template: TemplateSpec {
         dependencies: vec![
-            Dependency::path("my-app-types", "../types"),
+            Dependency {
+                name: "my-app-types".into(),
+                version: "*".into(), // ignored for path dependencies
+                source: DependencySource::Path { path: PathBuf::from("../types") },
+                features: vec![],
+            },
             // any other crates scripts need
         ],
         helpers_src:    Some(include_str!("helpers.rs").into()),
@@ -733,9 +805,9 @@ No `unsafe`, no serde, no `async`. `db.fetch_user(42)` calls the generated stub,
 the `u64` argument with bincode, issues the Wasm import call, and decodes the returned bytes to
 `Result<User, DbError>`.
 
-`cargo check` validates the script against the prelude types. Type errors in `src/script.rs` are
-returned as normalized diagnostics. `cargo build` then produces a single self-contained
-`wasm32-wasip1` module: shared types + helpers + grunt-sdk + script logic + std.
+`cargo build` validates and builds in one pass. Type errors in `src/script.rs` are returned as
+normalized diagnostics and stop before final codegen. On success, the output is a single
+self-contained `wasm32-wasip1` module: shared types + helpers + grunt-sdk + script logic + std.
 
 ### (c) Execution
 
@@ -775,7 +847,7 @@ Instantiation sequence (per call):
 
 1. Retrieve script `Module` from cache (or compile; cached on first use).
 2. Create a `Store` with resource limits (memory cap, epoch timeout).
-3. Register host functions via `DbHostImpl::link()`.
+3. Reuse the linker configured once at `Grunt::new` via `DbHostImpl::link()`.
 4. Instantiate the script module. Call `_execute(req_bytes)`.
 
 ### (d) `grunt-sdk`'s Role
@@ -831,14 +903,75 @@ pub trait HostApi<S>: Send + Sync {
     fn link(&self, linker: &mut wasmtime::Linker<S>) -> anyhow::Result<()>;
 }
 
-pub struct Script<S> {
-    pub id: ScriptId,
+pub struct CompiledScript {
+    pub id:       ScriptId,
     pub wasm_hash: [u8; 32],
+    pub warnings: Vec<Diagnostic>,  // compiler warnings from successful compilation
     /* ... */
+}
+
+pub struct PreparedScript<S, Req, Res> {
+    pub id: ScriptId,
+    /* ... */
+}
+
+impl CompiledScript {
+    /// Bind host state and request/response types once for repeat execution.
+    pub fn bind<S, Req, Res>(&self) -> PreparedScript<S, Req, Res>
+    where
+        Req: serde::Serialize + 'static,
+        Res: serde::de::DeserializeOwned + 'static,
+        S: Send + Sync + 'static,
+    {
+        /* ... */
+    }
 }
 
 /// Stable identifier for a compiled script. Derived from the cache key hash.
 pub type ScriptId = [u8; 32];
+
+pub struct CompileReport {
+    pub schema_version: u32,
+    pub toolchain:      ToolchainInfo,
+    pub diagnostics:    Vec<Diagnostic>,
+    pub summary:        DiagnosticSummary,
+    pub raw:            RawOutput,
+}
+
+pub struct Diagnostic {
+    pub level:    DiagnosticLevel,
+    pub code:     Option<String>,
+    pub message:  String,
+    pub spans:    Vec<DiagnosticSpan>,
+    pub rendered: Option<String>,
+}
+
+pub struct DiagnosticSpan {
+    pub file:         String,
+    pub line_start:   u32, pub column_start: u32,
+    pub line_end:     u32, pub column_end:   u32,
+    pub label:        Option<String>,
+    pub is_primary:   bool,
+    pub code_frame:   Option<CodeFrame>,
+}
+
+pub struct CodeFrame {
+    pub start_line: u32,
+    pub lines:      Vec<String>,   // pre-rendered annotated source lines
+}
+
+pub enum DiagnosticLevel { Error, Warning, Note, Help }
+
+pub struct DiagnosticSummary { pub errors: u32, pub warnings: u32 }
+
+pub struct ToolchainInfo  { pub rustc: String, pub cargo: String }
+
+pub struct RawOutput { pub stderr: String, pub stdout: String }
+
+impl CompileReport {
+    /// Serialize to the canonical JSON schema. Schema version is included in the output.
+    pub fn to_json(&self) -> String { /* ... */ }
+}
 
 #[derive(Debug)]
 pub enum GruntError {
@@ -853,13 +986,32 @@ pub enum GruntError {
     /// Host-side failure (linking, serialization, I/O).
     HostError(anyhow::Error),
 }
+
+impl GruntError {
+    /// Decode a `GuestError` payload into a typed integrator-defined error value.
+    /// Returns `None` if this is not a `GuestError` variant.
+    pub fn as_guest_error<E: serde::de::DeserializeOwned>(&self) -> Option<Result<E, bincode::Error>> {
+        match self {
+            GruntError::GuestError(bytes) => Some(bincode::deserialize(bytes)),
+            _ => None,
+        }
+    }
+}
 ```
 
 `S` is fully integrator-defined. `GruntConfig.host` is required; integrators that need no custom
-host functions pass a no-op impl over their chosen state type (often `()`).
+host functions pass a no-op impl over their chosen state type (often `()`). Grunt provides a
+built-in no-op implementation:
 
-The API is async-only. Integrators that need a synchronous wrapper can use `tokio::block_on` or
-similar.
+```rust
+// Grunt ships this impl; no boilerplate required for the simple case.
+impl<S: Send + Sync + 'static> HostApi<S> for () {
+    fn link(&self, _: &mut wasmtime::Linker<S>) -> anyhow::Result<()> { Ok(()) }
+}
+```
+
+The API is async-only. Integrators that need a synchronous wrapper can call `block_on` on their
+runtime handle (for example, `tokio::runtime::Handle::block_on`) or use an equivalent runtime.
 
 ### Initialization
 
@@ -878,7 +1030,7 @@ let grunt = Grunt::new(GruntConfig::<MyHostState> {
 
 ```rust
 // 1) Prepare (hash → cache lookup → compile if miss)
-let script = match grunt.prepare(llm_code).await {
+let compiled = match grunt.prepare(llm_code).await {
     Ok(s) => s,
     Err(GruntError::CompileError(report)) => {
         return handle_llm_fix(report.to_json());
@@ -886,20 +1038,27 @@ let script = match grunt.prepare(llm_code).await {
     Err(e) => return Err(e.into()),
 };
 
-// 2) Execute typed call
+// 2) Bind request/response + host-state types once
+let script = compiled.bind::<MyHostState, MyRequestType, MyResponseType>();
+
+// 3) Execute typed call
 let result: MyResponseType = script.execute(my_request_data, my_host_state).await?;
 ```
 
-### `Script::execute` Signature
+### `PreparedScript::execute` Signature
 
 ```rust
-impl<S> Script<S> {
+impl<S, Req, Res> PreparedScript<S, Req, Res>
+where
+    Req: Serialize,
+    Res: DeserializeOwned,
+{
     /// Execute the compiled script with a request payload.
     ///
     /// Each call instantiates a fresh Wasm store with its own resource limits and caller-supplied
     /// host state.
-    /// The same `Script` may be called concurrently.
-    pub async fn execute<Req: Serialize, Res: DeserializeOwned>(
+    /// The same `PreparedScript` may be called concurrently.
+    pub async fn execute(
         &self,
         req: Req,
         host_state: S,
@@ -909,10 +1068,11 @@ impl<S> Script<S> {
 }
 ```
 
-The API is typed-only; there is no `execute_bytes` escape hatch in MVP. Resource limits
-(timeout, memory cap) are global — no per-call overrides. Host state lifecycle is
-integrator-controlled via the `host_state` argument (`S`). Instance pooling is deferred until
-benchmarks show it is needed.
+The API is typed-only; there is no `execute_bytes` escape hatch in MVP. `prepare()` returns a
+state-independent `CompiledScript`, and `bind()` produces a `PreparedScript<S, Req, Res>` that
+fixes host-state/request/response types at a single call site. Resource limits (timeout, memory
+cap) are global — no per-call overrides. Host state lifecycle is integrator-controlled via the
+`host_state` argument (`S`). Instance pooling is deferred until benchmarks show it is needed.
 
 ## Compilation Pipeline
 
@@ -943,8 +1103,8 @@ end-to-end flow for a single `prepare()` call.
    - Validate required entrypoint signature before compile (static source check).
    - Reject script-driven multi-file inclusion patterns (`mod foo;`, `#[path=...]`) via
      pre-compilation static analysis on `src/script.rs`.
-   - Block compile-time ambient-access macros (`include_*`, `env!`, `option_env!`) by default via
-     pre-compilation static analysis.
+   - Block compile-time ambient-access macros (`include!`, `include_str!`, `include_bytes!`,
+     `env!`, `option_env!`) by default via pre-compilation static analysis.
    - Enforce source policy (including "unsafe forbidden in script source" and banned
      macros/attributes).
    - Apply compile defaults `panic = abort` and threads disabled.
@@ -954,37 +1114,42 @@ end-to-end flow for a single `prepare()` call.
    scan is sufficient for MVP. A `syn`-based parse is the upgrade path if stricter enforcement is
    needed.
 
+   `banned_macros` is enforced at token-scan time only; there is no additional compiler-level
+   mechanism. This is a best-effort filter for hallucinated code — it catches obvious bad names
+   before invoking Cargo, not as a security boundary. The threat model (hallucinated, not
+   adversarial code) makes this sufficient for MVP.
+
 3. **Compute cache key**
    - Hash: script source + `template-revision` (see [Cache Key](#cache-key-invalidation)).
 
 4. **Cache lookup**
-   - If hit: return `Script` referencing cached artifacts.
+   - If hit: return `CompiledScript` referencing cached artifacts, with `warnings` populated from
+     the stored metadata.
 
-5. **Typecheck phase (required)**
-   - Run `cargo check --target wasm32-wasip1 --locked --frozen --offline --message-format=json`.
-   - Rationale: `cargo check` is significantly faster than `cargo build`; returning errors early
-     avoids the full codegen cost for scripts with type errors (the common LLM failure mode).
-   - If errors: return `CompileError` immediately and skip build.
-
-6. **Build artifact**
+5. **Compile and Typecheck**
    - Run `cargo build --target wasm32-wasip1 --locked --frozen --offline --message-format=json`.
-   - Output is a single self-contained `wasm32-wasip1` module containing shared types, helpers,
-     grunt-sdk, script logic, and std.
+   - `rustc` natively fails fast after analysis if there are type errors, skipping LLVM codegen
+     automatically. This provides the speed of `cargo check` on failure, without paying for
+     double-parsing on success.
+   - If type errors exist, parse the JSON stream and return `CompileError`.
+   - On success, the output is a single self-contained `wasm32-wasip1` module.
    - Extract wasm output path.
    - Validate required ABI exports (`_execute`, `alloc`, `dealloc`) and signatures.
    - Additional exports are ignored for MVP.
 
-7. **Persist artifacts + index**
-   - Store wasm bytes, metadata.
+6. **Persist artifacts + index**
+   - Store wasm bytes and metadata, including the full `Vec<Diagnostic>` for any compiler
+     warnings. Warnings are serialized into the index entry so they are replayed verbatim on
+     future cache hits.
    - Optionally precompile/serialize module for Wasmtime and store it.
 
-8. **Release workspace slot**
+7. **Release workspace slot**
    - Return slot to pool after scrubbing mutable files.
    - Apply idle-retention policy (`retain_copies = N`) and evict excess idle slots.
 
 ## Execution Pipeline
 
-The Execution Pipeline describes a single `Script::execute()` call.
+The Execution Pipeline describes a single `PreparedScript::execute()` call.
 
 1. **Load script module**
    - Retrieve the script `Module` from cache (Wasm → native compilation via Wasmtime cache).
@@ -993,8 +1158,16 @@ The Execution Pipeline describes a single `Script::execute()` call.
 2. **Instantiate**
    - Create a per-call `Store` with resource limits (memory cap, epoch timeout) and caller-provided
      host state (`S`).
-   - Register host functions via `HostApi::link()`.
-   - Instantiate the script module via `wasmtime::Linker`.
+   - Instantiate the script module via a pre-built `wasmtime::Linker`.
+   - The `Linker` is built once at `Grunt::new` time by calling `HostApi::link()`; it is reused
+     for all subsequent instantiations. The caller-provided host state `S` is placed in the
+     `Store` and accessed by host closures via `store.data_mut()`, not re-registered per call.
+
+   The `Linker<S>` is created once at `Grunt::new` and reused for all instantiations. Host
+   function closures registered via `HostApi::link()` capture shared resources (e.g. `Arc<DbPool>`)
+   at registration time. Per-call state `S` flows in through `Store::new(engine, host_state)` and
+   is accessed inside closures via `store.data_mut()`. This follows the standard Wasmtime pattern:
+   shared linker configuration plus per-store caller state.
 
 3. **Invoke**
    - Encode request to bytes via `grunt-sdk` codec.
@@ -1024,19 +1197,30 @@ Returned as a normalized report:
   "toolchain": { "rustc": "…", "cargo": "…" },
   "diagnostics": [
     {
-      "file": "src/script.rs",
-      "line": 12,
-      "column": 5,
-      "end_line": 12,
-      "end_column": 18,
       "level": "error",
       "code": "E0308",
       "message": "mismatched types: expected `String`, found `i32`",
-      "help": "…",
-      "code_frame": {
-        "start_line": 10,
-        "lines": ["10 | ...", "11 | ...", "12 | let x: String = 1;", "   |                ^^^"]
-      }
+      "spans": [
+        {
+          "file": "src/script.rs",
+          "line_start": 12,
+          "column_start": 5,
+          "line_end": 12,
+          "column_end": 18,
+          "label": "expected `String`, found `i32`",
+          "is_primary": true,
+          "code_frame": {
+            "start_line": 10,
+            "lines": [
+              "10 | ...",
+              "11 | ...",
+              "12 | let x: String = 1;",
+              "   |                ^^^"
+            ]
+          }
+        }
+      ],
+      "rendered": "error[E0308]: mismatched types\n  --> src/script.rs:12:5\n   ..."
     }
   ],
   "summary": { "errors": 1, "warnings": 0 },
@@ -1054,16 +1238,20 @@ a repair prompt is application-specific and the integrator's responsibility.
 - `timeout`
 - `trap` (with trap code/message)
 - `guest_error` (bincode bytes; integrator decodes to their concrete error type)
-- `host_error` (linking, decode/encode, I/O)
+- `host_error` (linking, decode/encode, I/O, and catchable host-function panics)
+- host panics with `panic = abort` terminate the process and cannot be surfaced as `GruntError`
 
 ## Security Model
 
 ### Threat Model
 
-- Scripts are untrusted and may be malicious or buggy.
+- Scripts are untrusted and may be malicious or buggy, but MVP is tuned for non-adversarial
+  (hallucinated/buggy) input quality.
 - Integrator-supplied template inputs (`TemplateSpec`, including dependencies and prelude) are
   trusted configuration.
 - Grunt is not a hardened defense against compiler/toolchain/kernel zero-days.
+- Public/adversarial deployment is out of scope unless integrators add external OS/container
+  sandboxing around compilation and execution.
 
 ### Compile-Time Boundary
 
@@ -1082,7 +1270,9 @@ Per-script builds:
 **Static analysis (pre-compilation):**
 
 - `mod foo;` and `#[path=...]` declarations are rejected to prevent multi-file inclusion.
-- `include_*`, `env!`, and `option_env!` macros are blocked by default.
+- `include!`, `include_str!`, `include_bytes!`, `env!`, and `option_env!` macros are blocked
+  by default. `include!` is explicitly listed because it reads and includes a Rust source file
+  (not just raw bytes), which could be used to inject arbitrary code from the host filesystem.
 - Validation is done via token scan on `src/script.rs` before any Cargo invocation.
 
 **Compile-time risk:**
@@ -1092,6 +1282,26 @@ Per-script builds:
 - Integrators that include proc-macros or build scripts accept elevated compile-time risk.
 - Grunt documents this risk; dependency-source and crate-policy restrictions are
   integrator-controlled.
+
+**Compile-time exfiltration risk:** because `rustc` runs natively on the host, a determined
+adversary could craft script source that embeds host filesystem content into the Wasm binary (e.g.
+by encoding it as a static byte array). The blocked-macro list reduces the attack surface for
+hallucinated code but is not a complete defence against deliberate exfiltration. Integrators
+exposing Grunt to adversarial input must apply an OS-level sandbox as described below.
+
+**Countermeasures for High-Risk Environments:**
+
+If an integrator wants to deploy Grunt against truly adversarial input (for example, a public
+playground), relying solely on `rustc` behavior is insufficient. Integrators must wrap the Grunt
+host process (or at least the compilation phase) in a strong OS-level sandbox:
+
+- **Linux:** `bwrap` (Bubblewrap), `firejail`, `seccomp`, or gVisor.
+- **Containers:** run the Grunt compilation pool inside an ephemeral, network-isolated
+  Docker/gVisor container with a read-only root filesystem and restricted mount points.
+
+_Note:_ Grunt itself does not shell out to `bwrap` or Docker because doing so robustly across
+platforms (Linux/macOS) adds significant operational complexity. True adversarial sandboxing is
+an integrator-level deployment concern.
 
 ### Runtime Containment
 
@@ -1131,8 +1341,8 @@ Stable metric names (emitted as `tracing` fields on structured events):
 | `grunt.cache.size_bytes`         | —                                | On-disk artifact cache size       |
 | `grunt.cache.evictions_total`    | —                                | LRU evictions from artifact cache |
 
-For `grunt.build.duration_ms`, `phase` values are `lookup`, `check`, and `build`, and `result`
-values are `success` or `error`. For `grunt.execute.duration_ms`, `result` follows runtime
+For `grunt.build.duration_ms`, `phase` values are `lookup` and `build`, and `result` values are
+`success` or `error`. For `grunt.execute.duration_ms`, `result` follows runtime
 outcomes: `success`, `guest_error`, `trap`, `timeout`, `host_error`.
 
 Script identity is tracked by the first 8 hex characters of the cache-key hash (enough to
@@ -1168,7 +1378,48 @@ Use this as the working queue for the next iteration passes.
 - [ ] **Path-dependency fingerprinting:** specify the exact digest algorithm and scope for
       `template-revision` (canonicalization and symlink handling for full-content startup hashing).
 
+### Future Security Enhancements
+
+- [ ] **Compilation-isolation feasibility scan:** investigate whether a non-native compiler
+      execution model is realistic for Grunt's threat model. A Wasm-hosted `rustc` path is
+      currently speculative and likely blocked on upstream toolchain support.
+
+### API Design
+
+- [ ] **`helpers_src` multi-file support:** `helpers_src: Option<String>` is a single source
+      string. Real integrators may need multiple helper modules. Decide: support
+      `Vec<(filename, source)>`, require concatenation, or keep single-file with a documented
+      workaround.
+- [ ] **Typed-handle split rollout:** implement and document the decided
+      `CompiledScript` + `PreparedScript<S, Req, Res>` API shape across examples and migration
+      notes.
+- [ ] **`execute` host state ownership:** `execute` takes `host_state: S` by value. Document
+      explicitly that `S` must be cheap to move (i.e. contain only `Arc`-wrapped resources).
+      Consider whether a factory `impl Fn() -> S` signature would be cleaner.
+- [ ] **`Dependency` convenience constructors:** decide whether to add ergonomic constructors
+      (`crates_io`, `git`, `path`) or keep explicit struct literals for API clarity.
+- [ ] **`GruntConfig` validation:** document what `Grunt::new` does with degenerate inputs:
+      `max_concurrent_builds = 0`, `retain_copies = 0`, empty `root_dir`, etc. Fail fast with
+      actionable errors or clamp to minimums.
+
+### Vault
+
+- [ ] **Wasm artifact size limit:** a monomorphization-heavy or malformed script could produce a
+      very large artifact. Add a configurable `max_artifact_bytes` limit (in `CompilePolicy` or
+      `GruntConfig`) and fail compilation if exceeded before persisting.
+- [ ] **Precompiled module serialization default:** step 6 of the pipeline marks Wasmtime module
+      serialization as "optional". Given it eliminates repeated Wasm→native compilation on
+      restart, it should be default-on with an explicit opt-out, not opt-in.
+- [ ] **Graceful shutdown / `Drop` behavior:** unspecified what happens when `Grunt` is dropped
+      with active builds in flight. Define: does `Drop` wait for active builds, cancel them, or
+      leave workspace copies dirty? The process lock and redb index both need clean-close
+      semantics.
+
 ### Documentation
 
+- [ ] **`grunt-sdk` vs `grunt-sdk-host` packaging:** spec says "crate (or feature flag)" without
+      deciding. Resolve: two separately published crates (`grunt-sdk` / `grunt-sdk-host`) or one
+      crate with a `host` feature gate. Two crates avoids leaking host dependencies into guest
+      builds.
 - [ ] **Integrator responsibility matrix:** explicitly document what Grunt guarantees vs what
       integrators must handle.
