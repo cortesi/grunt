@@ -49,11 +49,12 @@ execute the result inside a resource-limited sandbox.
   template manifests, generated wrapper sources, lockfile, dependency fingerprints (including
   path-dependency file contents hashed at startup), toolchain, compile policy, and Grunt version.
   Computed once at startup and fixed for the process lifetime; changes are only observed after
-  process restart.
+  process restart. Path dependencies are fingerprinted by SHA-256 over sorted (canonical-path,
+  file-content) pairs for all files under the dependency root; symlinks are followed.
 - **TemplateSpec**: integrator-supplied configuration defining the curated dependency set, helper
   source files, and compile policy. Trusted input; scripts cannot influence it.
 - **Artifact cache**: persisted mapping from (script-hash + template-revision) → (component bytes,
-  serialized Wasmtime component, diagnostic metadata).
+  diagnostic metadata). Wasmtime's native compilation cache handles fast reload separately.
 - **Workspace copy pool**: bounded set of reusable per-job source trees keyed by
   `template-revision`, each preserving incremental Cargo build artifacts between jobs.
 - **Shared types**: integrator-defined Rust types shared between host and guest; must implement
@@ -99,12 +100,22 @@ issue (missing toolchain, disk full, etc.) is resolved.
 1. Validate toolchain: `rustc`, `cargo`, and the `wasm32-wasip2` target must be present.
 2. Compute `template-revision` from all template inputs.
 3. Compare against the persisted marker at `root_dir/cache/startup-revision`. If it differs,
-   clear all caches (`root_dir/cache/` and `root_dir/workspace/pool/`) before accepting work,
-   then write the new marker. Stale revision directories under `pool/` are also eligible for
-   asynchronous LRU/TTL cleanup after startup.
-4. Run `cargo fetch` to populate the local registry cache.
-5. Unless `skip_warmup` is set, run a warmup build against a trivial script to pre-fill
+   activate a new revision namespace: regenerate `root_dir/workspace/template/`, write the new
+   marker only after regeneration succeeds, and treat prior revision directories as stale and
+   ineligible for lookups. Stale revision directories are removed automatically (startup sweep +
+   background GC), with no operator cleanup required. If activation fails partway (disk full, I/O
+   error), fail fast with an actionable error — do not serve requests against a mixed-state cache.
+4. Scan pool slots for the current `template-revision`; discard any slot missing its completion
+   marker (written as the last step of slot initialisation). Partial slots are left from a prior
+   crash and must not be used.
+5. Run `cargo fetch` to populate the local registry cache.
+6. Unless `skip_warmup` is set, run a warmup build against a trivial script to pre-fill
    incremental Cargo artifacts. This is the primary source of warm-rebuild speed.
+
+**Drop behavior:** when `Grunt` is dropped, in-flight `prepare()` futures are cancelled (their
+subprocess is killed and workspace slots released), the epoch-ticker background thread is joined,
+and the process lock is released. Active `execute()` calls run to completion or timeout; `Drop`
+does not forcibly terminate running Wasm instances.
 
 Subsequent per-script builds run with `--frozen`; Cargo never accesses the network during script
 compilation and refuses lockfile drift. Template regeneration only happens on process restart —
@@ -131,7 +142,7 @@ Acquire:
 
 Release:
 
-- Scrub mutable files (`src/script.rs`, build outputs).
+- Scrub mutable source files (`src/script.rs`, temporary generated files).
 - Retain incremental artifacts in the slot's `target-dir` for warm rebuilds.
 - Evict LRU idle slots above `retain_copies`; active slots are never evicted.
 
@@ -167,15 +178,16 @@ Each execution gets a dedicated `Store` with:
   `engine.increment_epoch()` every `epoch_interval`. Integrators configure `epoch_interval`, but
   Grunt owns ticker lifecycle and must join the thread on `Drop` (see
   [Open Questions](#open-questions-checklist)).
-- Optional fuel metering.
+- Optional fuel metering (deferred in MVP; not exposed in `GruntConfig` yet).
 - Bounded table/instance/memory counts.
 
 Epoch interruption applies while guest Wasm is running. Blocking host calls need their own timeout
 or cancellation strategy.
 
-Because scripts compile with `panic = abort`, panics typically emit a panic message to stderr
-before executing Wasm `unreachable`. Wasmtime surfaces this as a trap. `GruntError::Trap` includes
-both the trap description and trailing captured stderr, making panics actionable for repair loops.
+When `CompilePolicy::panic_abort` is enabled (default), panics typically run the panic hook and
+emit a message to stderr before executing Wasm `unreachable`. Wasmtime surfaces this as a trap.
+`GruntError::Trap` includes the trap description and trailing captured stderr, making many panic
+failures actionable for repair loops.
 
 #### WASI Policy
 
@@ -184,8 +196,9 @@ with no filesystem preopens, no inherited environment, and no implicit stdio for
 must apply clock/random behavior explicitly in policy wiring rather than relying on runtime
 defaults.
 
-Note: if clocks are disabled, scripts using `std::time::Instant`/`SystemTime` should fail
-predictably (trap/error) and this behavior should be covered by tests.
+Note: if clocks are disabled, calls depending on WASI clocks (for example `Instant::now` or
+`SystemTime::now`) should fail deterministically. The exact failure mode should be covered by
+tests.
 
 Guest stdout/stderr is captured to a per-execution buffer (64 KiB cap) and returned alongside
 the execution result, separate from the response payload. Output beyond 64 KiB is silently
@@ -205,6 +218,10 @@ components; any template change produces a new revision and invalidates all cach
 **Secondary (Wasmtime native-compilation cache):** component/core-Wasm→native cache at
 `root_dir/cache/wasmtime/`. Eliminates repeated JIT/AOT overhead across restarts. Grunt enables
 this explicitly at startup.
+
+Cache maintenance is self-managing. Reads are always scoped to the active `template-revision`;
+stale revisions are never read after a revision switch. Cleanup is automatic (startup sweep plus
+background GC) and requires no manual intervention.
 
 Eviction: configurable size limit (`cache_max_bytes`, default 512 MiB) with LRU eviction and
 optional TTL (`cache_ttl`, default none). Typical scripts are 1–5 MiB; 512 MiB holds 100–500
@@ -268,10 +285,10 @@ world script {
 
 Decode failures follow the call direction: if the host cannot decode the guest's return bytes
 (e.g. a schema mismatch not caught by `template-revision`), the result is `GruntError::HostError`.
-If the guest cannot decode incoming request bytes, it traps. In practice,
-`template-revision` invalidation prevents most schema drift. Decode failures can still occur when
-callers call `bind()` with incorrect `Req`/`Res` types; those are integration errors and should
-be caught by tests.
+If the guest cannot decode incoming request bytes, execution fails as a guest failure (typically a
+trap from generated entry glue). In practice, `template-revision` invalidation prevents most
+schema drift. Decode failures can still occur when callers call `bind()` with incorrect `Req`/`Res`
+types; those are integration errors and should be caught by tests.
 
 `declare_host_fns!` generates typed guest stubs that call the internal WIT import
 `host.call(name, payload)`. `register_host_fn!` registers typed handlers in Grunt's host registry.
@@ -359,8 +376,9 @@ Shared types must implement `serde::Serialize + serde::DeserializeOwned` and sho
 fixed-width integers (`u32`, `u64`, `i32`, `i64`) over `usize`/`isize` to keep the wire schema
 explicit across a 32-bit guest and 64-bit host. Define them once in a crate referenced as a
 `TemplateSpec.dependencies` path dependency or inline via `helpers_src`. Both the host binary and
-the template workspace depend on this crate; host and guest cannot disagree on struct layout or
-variant ordering — the Rust compiler enforces it on both sides at compile time.
+the template workspace depend on this crate. When both sides use that shared crate, the compiler
+enforces one definition on each side. Bind-time mismatches (`bind::<Req, Res>`) can still surface
+as runtime decode errors and should be covered by integration tests.
 
 #### `HostApi` and Host State
 
@@ -390,23 +408,24 @@ Internally, Grunt uses `wasmtime::component::Linker<S>` and bindings generated w
 
 ### Architecture Defaults
 
-| Concern                               | Default                                                              |
-| ------------------------------------- | -------------------------------------------------------------------- |
-| Workspace isolation                   | `WorkspaceMode::PerJobCopyPool`                                      |
-| Pool slot retention                   | `retain_copies = max_concurrent_builds`                              |
-| Template updates                      | host restart only; no hot mutation                                   |
-| Cache invalidation on template change | full clear before serving requests                                   |
-| Compilation                           | single-phase: `cargo build --target wasm32-wasip2`                   |
-| Toolchain                             | system-installed; preflight validation on `Grunt::new`               |
-| Hardening                             | unsafe forbidden in script source, `panic = abort`, threads disabled |
-| Compiler profile                      | `opt-level = 1`, `lto = off`, `debuginfo = 1`                        |
-| Performance tuning                    | one global mode toggle (balanced vs max-perf); no per-script tuning  |
-| ABI                                   | `wasm32-wasip2` component; internal WIT world hidden by `grunt-guest` |
-| Wire codec                            | `wincode`, accessed only through the `codex` module                  |
-| WASI                                  | deny-all by default                                                  |
-| Guest entrypoint                      | `#[grunt_guest::main]` attribute macro                               |
-| Wasmtime native cache                 | enabled at `root_dir/cache/wasmtime/`                                |
-| Startup warmup build                  | enabled; disable via `GruntConfig::skip_warmup`                      |
+| Concern                               | Default                                                                      |
+| ------------------------------------- | ---------------------------------------------------------------------------- |
+| Workspace isolation                   | `WorkspaceMode::PerJobCopyPool`                                              |
+| Pool slot retention                   | `retain_copies = max_concurrent_builds`                                      |
+| Template updates                      | host restart only; no hot mutation                                           |
+| Cache invalidation on template change | revision-scoped; stale revisions excluded immediately and GC'd automatically |
+| Compilation                           | single-phase: `cargo build --target wasm32-wasip2`                           |
+| Toolchain                             | system-installed; preflight validation on `Grunt::new`                       |
+| Hardening                             | unsafe forbidden in script source, `panic = abort`, threads disabled         |
+| Compiler profile                      | `opt-level = 1`, `lto = off`, `debuginfo = 1`                                |
+| Performance tuning                    | one global mode toggle (balanced vs max-perf); no per-script tuning          |
+| ABI                                   | `wasm32-wasip2` component; internal WIT world hidden by `grunt-guest`        |
+| Wire codec                            | `wincode`, accessed only through the `codex` module                          |
+| WASI                                  | deny-all by default                                                          |
+| Guest entrypoint                      | `#[grunt_guest::main]` attribute macro                                       |
+| Wasmtime native cache                 | enabled at `root_dir/cache/wasmtime/`                                        |
+| Startup warmup build                  | enabled; disable via `GruntConfig::skip_warmup`                              |
+| Deployment topology                   | in-process default; explicit worker boundary for future out-of-process mode  |
 
 ## Integrator API
 
@@ -418,7 +437,7 @@ The API is async-only; integrators needing a synchronous wrapper can use
 
 ```rust
 /// Top-level configuration. All resource-limit and cache fields have sensible defaults;
-/// only root_dir and host are required.
+/// only root_dir, template, and host are required.
 pub struct GruntConfig<S> {
     /// Directory for all persistent state: caches, workspace pool, and process lock.
     pub root_dir:              PathBuf,
@@ -433,10 +452,12 @@ pub struct GruntConfig<S> {
     /// Host function registrar. Use `Box::new(())` when no host functions are needed.
     pub host:                  Box<dyn HostApi<S>>,
 
-    /// Hard timeout per execute() call. Default: 30 s.
+    /// Default timeout per execute() call and upper bound for per-call overrides.
+    /// Default: 30 s.
     pub execution_timeout:     std::time::Duration,
 
-    /// Hard Wasm linear memory cap per execution. Default: 256 MiB.
+    /// Default Wasm linear memory cap per execution and upper bound for per-call
+    /// overrides. Default: 256 MiB.
     pub max_memory_bytes:      usize,
 
     /// Maximum on-disk artifact cache size. LRU eviction applies above this limit.
@@ -504,17 +525,31 @@ pub struct CompilePolicy {
 
     /// Additional macro names to reject at token-scan time before invoking Cargo.
     /// Best-effort filter for hallucinated code; not a security boundary. Default: [].
-    pub banned_macros:    Vec<String>,
+    pub banned_macros:       Vec<String>,
+
+    /// Reject compiled component artifacts larger than this size in bytes before persisting.
+    /// Guards against monomorphization-heavy scripts that balloon artifact storage.
+    /// Default: 50 MiB.
+    pub max_artifact_bytes:  u64,
 }
 
 impl Default for CompilePolicy {
     fn default() -> Self {
-        Self { forbid_unsafe: true, panic_abort: true, threads_disabled: true, banned_macros: vec![] }
+        Self {
+            forbid_unsafe: true, panic_abort: true, threads_disabled: true,
+            banned_macros: vec![], max_artifact_bytes: 50 * 1024 * 1024,
+        }
     }
 }
 
+pub struct ExecuteLimits {
+    pub execution_timeout: Option<std::time::Duration>,
+    pub max_memory_bytes:  Option<usize>,
+}
+
 /// Capability-based WASI policy. Constructed via builder; default is deny-all.
-/// Without with_clocks(), scripts cannot use std::time::Instant or SystemTime.
+/// Without with_clocks(), calls that require WASI clocks (for example
+/// Instant::now/SystemTime::now) fail at runtime.
 pub struct WasiPolicy { /* ... */ }
 
 impl WasiPolicy {
@@ -536,6 +571,8 @@ impl<S: Send + Sync + 'static> Grunt<S> {
 
     /// Compile a script: hash source → cache lookup → cargo build on miss.
     /// Returns CompiledScript on success or GruntError::CompileError on type/syntax failure.
+    /// Cancellation: dropping the returned future kills the subprocess and releases the workspace
+    /// slot. No partial artifacts are persisted (writes are atomic).
     pub async fn prepare(&self, source: impl Into<String>) -> Result<CompiledScript, GruntError> { /* ... */ }
 }
 
@@ -574,8 +611,18 @@ where
     Res: serde::de::DeserializeOwned,
 {
     /// Execute the compiled script with a typed request and caller-provided host state.
+    /// Uses default resource limits from GruntConfig.
     /// host_state is taken by value; S should be cheap to move (hold only Arc-wrapped resources).
     pub async fn execute(&self, req: Req, host_state: S) -> Result<Res, GruntError> { /* ... */ }
+
+    /// Execute with per-call resource-limit overrides.
+    /// Overrides are bounded by the instance-level limits in GruntConfig.
+    pub async fn execute_with_limits(
+        &self,
+        req: Req,
+        host_state: S,
+        limits: ExecuteLimits,
+    ) -> Result<Res, GruntError> { /* ... */ }
 }
 
 /// Stable script identity derived from the cache key hash.
@@ -657,11 +704,9 @@ pub enum GruntError {
     /// Epoch deadline (execution_timeout) reached.
     Timeout,
 
-    /// Host-side failure: linking, encode/decode, I/O, or a catchable host-function panic.
-    /// Host function panics are host bugs and must be covered by integration tests.
-    /// When panic unwinding is enabled, catchable panics are surfaced here.
-    /// Hosts built with panic = abort terminate the process on panic; that mode is
-    /// incompatible with in-process panic isolation.
+    /// Host-side failure: linking, encode/decode, I/O, or host-function failure.
+    /// Host function panics are host bugs. Depending on panic strategy and unwind
+    /// boundaries, they may surface as HostError or terminate the process.
     HostError(anyhow::Error),
 }
 
@@ -678,9 +723,9 @@ impl GruntError {
 ```
 
 **API constraints (MVP):** The API is typed-only — there is no `execute_bytes` escape hatch.
-Resource limits (`execution_timeout`, `max_memory_bytes`) are global; there are no per-call
-overrides. Instance pooling (reusing a `Store` across calls) is deferred until benchmarks
-demonstrate it is needed.
+Resource limits have global defaults with optional per-call overrides, bounded by instance-level
+limits in `GruntConfig`. Instance pooling (reusing a `Store` across calls) is deferred until
+benchmarks demonstrate it is needed.
 
 ### Usage Pattern
 
@@ -859,8 +904,7 @@ fn execute(req: UpdateUserRequest) -> Result<UpdateUserResponse, GuestError> {
 
 No `unsafe`, no serde, no `async`. `db.fetch_user(42)` calls the generated stub, which encodes
 the argument with `codex` (wincode-backed), calls the internal WIT host dispatch import, and
-decodes the return to
-`Result<User, DbError>`.
+decodes the return to `Result<User, DbError>`.
 
 `cargo build` validates and compiles in one pass. Type errors stop before final codegen and are
 returned as normalized diagnostics. On success, the output is a single self-contained
@@ -906,9 +950,9 @@ Instantiation sequence per call:
 
 ### (d) `grunt-guest`'s Role
 
-**Type contract enforcement.** Shared types are defined once and depended on by both sides. Host
-and guest cannot disagree on struct layout or variant ordering — the Rust compiler enforces it at
-build time.
+**Type contract enforcement.** Shared types are defined once and depended on by both sides.
+When both sides use the shared crate, the compiler enforces one definition at build time. Binding
+the wrong `Req`/`Res` at runtime can still fail decode and should be covered by integration tests.
 
 **Invisible serialization.** `declare_host_fns!` and `#[grunt_guest::main]` hide all encode/decode
 behind typed Rust function signatures. Scripts call `db.fetch_user(42)` and receive
@@ -946,8 +990,7 @@ A single `prepare()` call flows through these stages:
 
 5. **Compile**
    - Run `cargo build --target wasm32-wasip2 --frozen --message-format=json`
-     using `tokio::process::Command` (not `std::process::Command`) to avoid blocking the async
-     executor thread pool.
+     using `tokio::process::Command` for async cancellation and non-blocking pipe reads.
    - `rustc` short-circuits after analysis on type errors, skipping LLVM codegen — the speed of
      `cargo check` on failure without the overhead of double-parsing on success.
    - On failure: parse JSON stream, return `GruntError::CompileError`.
@@ -955,12 +998,13 @@ A single `prepare()` call flows through these stages:
      `host.call(name, payload)`).
 
 6. **Persist artifacts**
+   - Reject the component if its size exceeds `CompilePolicy::max_artifact_bytes`.
    - Write component bytes and full diagnostic metadata atomically (`.tmp` → rename).
-   - Optionally serialize precompiled Wasmtime `Component` blobs for fast reload on restart. Keep
-     this independent from Wasmtime's own cache and benchmark whether both layers are needed.
+   - Fast reload on restart is handled by Wasmtime's native compilation cache at
+     `root_dir/cache/wasmtime/`; no additional serialization layer is needed.
 
 7. **Release workspace slot**
-   - Scrub mutable files; return slot to pool.
+   - Scrub mutable source files; return slot to pool.
    - Evict LRU idle slots above `retain_copies`.
 
 ## Execution Pipeline
@@ -978,7 +1022,7 @@ A single `PreparedScript::execute()` call:
      accessed inside handlers via `store.data_mut()`.
 
 3. **Invoke**
-   - Encode `Req` → bytes via `grunt-guest` codec.
+   - Encode `Req` → bytes via `codex::encode`.
    - Call component export `execute(payload)`; decode `result<list<u8>, list<u8>>`.
    - `ok(payload)`: decode payload → `Res`. `err(payload)`: return `GruntError::GuestError(bytes)`.
    - Host function calls are dispatched via the internal WIT import `host.call`.
@@ -988,7 +1032,7 @@ A single `PreparedScript::execute()` call:
    - `guest_error` — guest returned a structured error; integrator decodes via `as_guest_error`
    - `trap` — Wasm trap (out-of-bounds, unreachable); `panic = abort` panics appear here
    - `timeout` — epoch deadline reached
-   - `host_error` — linking failure, encode/decode error, I/O error, or catchable host panic
+   - `host_error` — linking failure, encode/decode error, I/O error, or host-function failure
 
 ## Error Model
 
@@ -1046,6 +1090,8 @@ into a repair prompt is application-specific.
 - Integrator-supplied template inputs (`TemplateSpec`, including dependencies and prelude) are
   trusted configuration.
 - Grunt is not a hardened defense against compiler/toolchain/kernel zero-days.
+- The architecture keeps a worker boundary so compilation/execution can move out-of-process for
+  adversarial deployments without changing the scripting API.
 - Public/adversarial deployment is out of scope unless integrators add external OS/container
   sandboxing around compilation and execution.
 
@@ -1134,78 +1180,6 @@ log entries without high-cardinality label explosion).
 
 ## Open Questions Checklist
 
-### ABI and SDK
-
 - [ ] **Artifact size benchmark:** measure a realistic `wasm32-wasip2` component with serde +
       wincode + shared types + script logic. If artifacts are consistently >3 MB, revisit whether
       a two-phase (base + logic) compile strategy is worth the complexity.
-- [ ] **Codex contract tests:** add golden compatibility tests for `codex::{encode, decode}`
-      across host↔guest roundtrips and cache replay to prevent accidental wire-format drift.
-
-### Platform
-
-- [ ] **Internal WIT versioning policy:** define how Grunt versions `wit/grunt-runtime.wit` and
-      enforces compatibility between cached artifacts and runtime bindings.
-- [ ] **Toolchain gating for `wasip2`:** specify minimum supported versions for Rust, Wasmtime,
-      and WIT binding generators; fail fast with actionable errors when unsupported.
-
-### API Design
-
-- [ ] **Typed-handle split rollout:** implement and document the `CompiledScript` +
-      `PreparedScript<S, Req, Res>` API shape across all examples and migration notes.
-- [ ] **Bind-time host-state type safety:** `CompiledScript::bind` currently permits any `S`.
-      Decide whether `CompiledScript` should carry `S` from `Grunt<S>` to prevent mismatches at
-      compile time.
-- [ ] **`execute` host state ownership:** document that `S` must be cheap to move (contain only
-      `Arc`-wrapped resources). Consider whether a factory `impl Fn() -> S` signature would be
-      cleaner.
-- [ ] **`Dependency` convenience constructors:** decide whether to add ergonomic constructors
-      (`crates_io`, `git`, `path`) or keep explicit struct literals.
-- [ ] **`GruntConfig` validation:** specify `Grunt::new` behavior for degenerate inputs:
-      `max_concurrent_builds = 0`, `retain_copies = 0`, empty `root_dir`. Fail fast with
-      actionable errors or clamp to minimums.
-- [ ] **`prepare()` call coalescing:** concurrent `prepare()` calls with the same source hash
-      (all cache misses) each spawn a separate Cargo invocation. Decide whether to coalesce
-      in-flight compilations for identical cache keys.
-- [ ] **`prepare()` async cancellation safety:** behavior when the `prepare()` future is dropped
-      mid-build is unspecified. Define: kill the subprocess, detach and complete in background,
-      or leak the slot until timeout.
-- [ ] **`GuestError` decoding ergonomics:** `GruntError::GuestError(Vec<u8>)` exposes the
-      codex encoding as a user-visible detail. Consider a typed `GruntError<E>` with `E` as a
-      config-level type parameter to decode guest errors automatically.
-
-### Vault
-
-- [ ] **Component artifact size limit:** a monomorphization-heavy script could produce a very large
-      artifact. Add a configurable `max_artifact_bytes` limit (in `CompilePolicy` or
-      `GruntConfig`) and fail compilation if exceeded before persisting.
-- [ ] **Precompiled component serialization default:** step 6 of the compilation pipeline marks
-      Wasmtime component serialization as optional. Benchmark it against Wasmtime's native cache
-      and decide whether this layer should be default-on, opt-in, or removed.
-- [ ] **Graceful shutdown / `Drop` behavior:** unspecified what happens when `Grunt` is dropped
-      with active builds in flight. Define: does `Drop` wait for active builds, cancel them, or
-      leave workspace copies dirty? The process lock, redb index, and epoch-ticker background
-      thread all need clean-close semantics. A leaked ticker that outlives intended shutdown is a
-      lifecycle bug and complicates operational diagnostics.
-
-### Forge / Cache
-
-- [ ] **Workspace pool crash recovery:** a crash during workspace copy leaves the destination
-      partially copied. On startup, validate pool slot integrity (e.g. a completion marker file)
-      and discard incomplete slots.
-- [ ] **Cache clear partial failure:** if `Grunt::new` begins clearing a stale cache but fails
-      partway (disk full, I/O error), subsequent startup encounters a mixed-state cache. Specify
-      behavior: retry on next startup, fail fast, or best-effort recovery.
-- [ ] **Path-dependency fingerprinting:** specify the exact digest algorithm and scope for
-      `template-revision` (canonicalization and symlink handling for full-content startup hashing).
-
-### Security
-
-- [ ] **Compilation-isolation feasibility scan:** investigate whether a non-native compiler
-      execution model is realistic for Grunt's threat model. A Wasm-hosted `rustc` path is
-      currently speculative and likely blocked on upstream toolchain support.
-
-### Documentation
-
-- [ ] **Integrator responsibility matrix:** document explicitly what Grunt guarantees vs what
-      integrators must handle.
