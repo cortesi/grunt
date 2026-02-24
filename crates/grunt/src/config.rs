@@ -24,12 +24,18 @@ pub struct GruntConfig<S> {
     pub execution_timeout: Duration,
     /// Maximum guest memory per execution.
     pub max_memory_bytes: usize,
+    /// Maximum WASM table elements allowed per execution.
+    pub max_table_elements: u32,
     /// Maximum artifact cache size.
     pub cache_max_bytes: u64,
     /// Optional artifact TTL.
     pub cache_ttl: Option<Duration>,
+    /// Maximum number of compiled WASM components to keep in memory.
+    pub max_component_cache_entries: usize,
     /// Epoch increment interval.
     pub epoch_interval: Duration,
+    /// How often to run background GC for stale artifacts and pool slots.
+    pub gc_interval: Duration,
     /// Skip startup warmup compile.
     pub skip_warmup: bool,
 }
@@ -57,9 +63,12 @@ impl<S: Send + Sync + 'static> Default for GruntConfig<S> {
             host: Box::new(()),
             execution_timeout: Duration::from_secs(30),
             max_memory_bytes: 256 * 1024 * 1024,
+            max_table_elements: 10_000,
             cache_max_bytes: 512 * 1024 * 1024,
             cache_ttl: None,
+            max_component_cache_entries: 256,
             epoch_interval: Duration::from_millis(10),
+            gc_interval: Duration::from_secs(60),
             skip_warmup: false,
         }
     }

@@ -987,6 +987,7 @@ dependencies = [
  "fs2",
  "grunt-guest",
  "hex",
+ "indexmap",
  "postcard",
  "proc-macro2",
  "redb",

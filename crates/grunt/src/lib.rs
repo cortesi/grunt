@@ -3,10 +3,10 @@
 pub mod codex;
 pub mod config;
 pub mod error;
-pub mod forge;
+pub(crate) mod forge;
 pub mod grunt;
 pub mod host;
-pub mod vault;
+pub(crate) mod vault;
 
 pub use config::{
     CompilePolicy, Dependency, DependencySource, ExecuteLimits, GruntConfig, TemplateSpec,

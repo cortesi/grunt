@@ -65,6 +65,7 @@ pub struct StoreData<S> {
     /// Component resource table.
     pub table: ResourceTable,
     /// Captured stdout.
+    #[allow(dead_code)]
     pub stdout: MemoryOutputPipe,
     /// Captured stderr.
     pub stderr: MemoryOutputPipe,
@@ -107,6 +108,7 @@ pub fn build_store<S>(
     registry: Arc<HostRegistry<S>>,
     wasi_policy: &WasiPolicy,
     max_memory_bytes: usize,
+    max_table_elements: u32,
     execution_timeout: Duration,
     epoch_interval: Duration,
 ) -> Result<Store<StoreData<S>>, GruntError>
@@ -147,7 +149,7 @@ where
             stderr,
             limiter: GruntResourceLimiter {
                 max_memory_bytes,
-                max_table_elements: 10_000,
+                max_table_elements,
             },
         },
     );

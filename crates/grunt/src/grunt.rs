@@ -243,13 +243,13 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             toolchain,
             pool,
             cache: cache.clone(),
-            component_cache: ComponentCache::default(),
+            component_cache: ComponentCache::new(config.max_component_cache_entries),
             host_registry: Arc::new(host_registry),
             engine,
             linker,
         });
 
-        let gc_task = Some(spawn_gc_task(runtime.clone()));
+        let gc_task = Some(spawn_gc_task(runtime.clone(), config.gc_interval));
 
         let grunt = Self {
             runtime,
@@ -263,6 +263,11 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         }
 
         Ok(grunt)
+    }
+
+    /// Return `(artifact_count, total_bytes)` for the on-disk artifact cache.
+    pub fn cache_stats(&self) -> Result<(u64, u64), GruntError> {
+        self.runtime.cache.stats()
     }
 
     /// Compile a script or return a cache hit.
@@ -434,6 +439,7 @@ where
             &self.runtime.config.wasi_policy,
             timeout,
             max_memory_bytes,
+            self.runtime.config.max_table_elements,
             self.runtime.config.epoch_interval,
         )
         .await
@@ -521,23 +527,34 @@ fn compute_cache_key(source: &str, revision: [u8; 32]) -> [u8; 32] {
 
 fn spawn_gc_task<S: Send + Sync + 'static>(
     runtime: Arc<RuntimeState<S>>,
+    gc_interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let rt = runtime.clone();
-        let _ = tokio::task::spawn_blocking(move || cleanup_stale_revisions(&rt)).await;
+        match tokio::task::spawn_blocking(move || cleanup_stale_revisions(&rt)).await {
+            Ok(Err(err)) => tracing::warn!(error = %err, "grunt.gc.error"),
+            Err(err) => tracing::warn!(error = %err, "grunt.gc.panic"),
+            Ok(Ok(())) => {}
+        }
 
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        let mut interval = tokio::time::interval(gc_interval);
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         loop {
             interval.tick().await;
             let rt = runtime.clone();
-            let _ = tokio::task::spawn_blocking(move || cleanup_stale_revisions(&rt)).await;
+            match tokio::task::spawn_blocking(move || cleanup_stale_revisions(&rt)).await {
+                Ok(Err(err)) => tracing::warn!(error = %err, "grunt.gc.error"),
+                Err(err) => tracing::warn!(error = %err, "grunt.gc.panic"),
+                Ok(Ok(())) => {}
+            }
         }
     })
 }
 
-fn cleanup_stale_revisions<S: Send + Sync + 'static>(runtime: &Arc<RuntimeState<S>>) -> Result<(), GruntError> {
+fn cleanup_stale_revisions<S: Send + Sync + 'static>(
+    runtime: &Arc<RuntimeState<S>>,
+) -> Result<(), GruntError> {
     let pool_root = runtime.config.root_dir.join("workspace").join("pool");
 
     if pool_root.exists() {

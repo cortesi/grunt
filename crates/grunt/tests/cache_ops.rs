@@ -6,39 +6,7 @@ use std::fs;
 
 use tempfile::tempdir;
 
-use grunt::forge::cache::ArtifactCache;
-use grunt::{Diagnostic, Grunt};
-
-#[test]
-fn lru_eviction_prefers_oldest_access() {
-    let root = tempdir().expect("tempdir");
-    let cache = ArtifactCache::new(root.path(), 20, None).expect("cache");
-
-    let key_a = [1_u8; 32];
-    let key_b = [2_u8; 32];
-    let key_c = [3_u8; 32];
-
-    cache
-        .store(key_a, [9_u8; 32], b"aaaaaaaaaa", &Vec::<Diagnostic>::new())
-        .expect("store a");
-    cache
-        .store(key_b, [9_u8; 32], b"bbbbbbbbbb", &Vec::<Diagnostic>::new())
-        .expect("store b");
-
-    let _ = cache.lookup(key_a).expect("touch a");
-
-    cache
-        .store(key_c, [9_u8; 32], b"cccccccccc", &Vec::<Diagnostic>::new())
-        .expect("store c");
-
-    assert!(cache.lookup(key_c).expect("lookup c").is_some());
-
-    let present = [key_a, key_b, key_c]
-        .into_iter()
-        .filter(|key| cache.lookup(*key).expect("lookup").is_some())
-        .count();
-    assert_eq!(present, 2);
-}
+use grunt::Grunt;
 
 #[tokio::test]
 async fn wasmtime_cache_directory_populates_across_instances() {

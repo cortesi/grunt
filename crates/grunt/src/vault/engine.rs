@@ -17,6 +17,7 @@ use crate::error::GruntError;
 pub struct EngineRuntime {
     engine: Engine,
     stop: Arc<(Mutex<bool>, Condvar)>,
+    #[allow(dead_code)]
     epoch_counter: Arc<AtomicU64>,
     ticker: Option<thread::JoinHandle<()>>,
 }
@@ -90,6 +91,7 @@ impl EngineRuntime {
     }
 
     /// Number of ticker increments observed.
+    #[allow(dead_code)]
     pub fn epoch_count(&self) -> u64 {
         self.epoch_counter.load(Ordering::Relaxed)
     }

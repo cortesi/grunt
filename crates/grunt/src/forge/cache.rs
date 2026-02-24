@@ -64,62 +64,80 @@ impl ArtifactCache {
 
     /// Lookup artifact bytes and warnings.
     pub fn lookup(&self, key: [u8; 32]) -> Result<Option<(Vec<u8>, Vec<Diagnostic>)>, GruntError> {
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|err| GruntError::HostError(anyhow::anyhow!("redb read txn failed: {err}")))?;
-        let revisions = read_txn.open_table(REVISION_BY_KEY).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("open revisions table failed: {err}"))
-        })?;
+        let now = now_unix_secs();
 
-        if revisions
-            .get(key.as_slice())
-            .map_err(|err| GruntError::HostError(anyhow::anyhow!("lookup failed: {err}")))?
-            .is_none()
-        {
+        // All redb reads live in this block so that `read_txn` and its
+        // borrowed tables drop before the file I/O and any write transaction
+        // (e.g. `remove_key` or `touch_access`).
+        let outcome: Option<(bool, Vec<Diagnostic>)> = {
+            let read_txn = self.db.begin_read().map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("redb read txn failed: {err}"))
+            })?;
+            let revisions = read_txn.open_table(REVISION_BY_KEY).map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("open revisions table failed: {err}"))
+            })?;
+
+            if revisions
+                .get(key.as_slice())
+                .map_err(|err| GruntError::HostError(anyhow::anyhow!("lookup failed: {err}")))?
+                .is_none()
+            {
+                None
+            } else {
+                let expired = if let Some(ttl) = self.ttl {
+                    let ttl_secs = ttl.as_secs();
+                    let access_table = read_txn.open_table(ACCESS_LOG).map_err(|err| {
+                        GruntError::HostError(anyhow::anyhow!("open access table failed: {err}"))
+                    })?;
+                    if let Some(access_guard) = access_table.get(key.as_slice()).map_err(|err| {
+                        GruntError::HostError(anyhow::anyhow!("access lookup failed: {err}"))
+                    })? {
+                        now.saturating_sub(access_guard.value()) > ttl_secs
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+
+                let warnings = if let Some(warnings_guard) = read_txn
+                    .open_table(WARNINGS_JSON)
+                    .map_err(|err| {
+                        GruntError::HostError(anyhow::anyhow!("open warnings table failed: {err}"))
+                    })?
+                    .get(key.as_slice())
+                    .map_err(|err| {
+                        GruntError::HostError(anyhow::anyhow!("warnings lookup failed: {err}"))
+                    })? {
+                    serde_json::from_str::<Vec<Diagnostic>>(warnings_guard.value()).map_err(
+                        |err| {
+                            GruntError::HostError(anyhow::anyhow!(
+                                "failed to decode warnings json: {err}"
+                            ))
+                        },
+                    )?
+                } else {
+                    Vec::new()
+                };
+
+                Some((expired, warnings))
+            }
+            // read_txn, revisions, access_table all drop here
+        };
+
+        let (expired, warnings) = match outcome {
+            None => {
+                info!(counter_increment = 1_u64, key = %hex::encode(key), "grunt.build.cache_misses_total");
+                return Ok(None);
+            }
+            Some(pair) => pair,
+        };
+
+        if expired {
+            self.remove_key(key)?;
             info!(counter_increment = 1_u64, key = %hex::encode(key), "grunt.build.cache_misses_total");
             return Ok(None);
         }
-
-        let now = now_unix_secs();
-        if let Some(ttl) = self.ttl {
-            let ttl_secs = ttl.as_secs();
-            let access_table = read_txn.open_table(ACCESS_LOG).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("open access table failed: {err}"))
-            })?;
-            if let Some(access_guard) = access_table.get(key.as_slice()).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("access lookup failed: {err}"))
-            })? {
-                let last_access = access_guard.value();
-                if now.saturating_sub(last_access) > ttl_secs {
-                    drop(access_table);
-                    drop(revisions);
-                    drop(read_txn);
-                    self.remove_key(key)?;
-                    info!(counter_increment = 1_u64, key = %hex::encode(key), "grunt.build.cache_misses_total");
-                    return Ok(None);
-                }
-            }
-        }
-
-        let warnings = if let Some(warnings_guard) = read_txn
-            .open_table(WARNINGS_JSON)
-            .map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("open warnings table failed: {err}"))
-            })?
-            .get(key.as_slice())
-            .map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("warnings lookup failed: {err}"))
-            })? {
-            serde_json::from_str::<Vec<Diagnostic>>(warnings_guard.value()).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("failed to decode warnings json: {err}"))
-            })?
-        } else {
-            Vec::new()
-        };
-
-        drop(revisions);
-        drop(read_txn);
 
         let artifact_path = self.artifact_path(key);
         let artifact_bytes = fs::read(&artifact_path).map_err(|err| {
@@ -346,41 +364,46 @@ impl ArtifactCache {
             return Ok(());
         }
 
-        let read_txn = self
-            .db
-            .begin_read()
-            .map_err(|err| GruntError::HostError(anyhow::anyhow!("redb read txn failed: {err}")))?;
-        let access = read_txn.open_table(ACCESS_LOG).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("open access table failed: {err}"))
-        })?;
-        let sizes = read_txn.open_table(SIZE_BY_KEY).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("open sizes table failed: {err}"))
-        })?;
+        // Read access/size entries in a block so that `read_txn` and its
+        // borrowed tables drop before calling `remove_key` (which opens a
+        // write transaction).
+        let mut entries = {
+            let read_txn = self.db.begin_read().map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("redb read txn failed: {err}"))
+            })?;
+            let access = read_txn.open_table(ACCESS_LOG).map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("open access table failed: {err}"))
+            })?;
+            let sizes = read_txn.open_table(SIZE_BY_KEY).map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("open sizes table failed: {err}"))
+            })?;
 
-        let mut entries = Vec::new();
-        for row in access
-            .iter()
-            .map_err(|err| GruntError::HostError(anyhow::anyhow!("iterate access failed: {err}")))?
-        {
-            let (key, access_time) = row
-                .map_err(|err| GruntError::HostError(anyhow::anyhow!("access row error: {err}")))?;
-            let key_bytes = key.value();
-            if key_bytes.len() != 32 {
-                continue;
+            let mut entries = Vec::new();
+            for row in access.iter().map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("iterate access failed: {err}"))
+            })? {
+                let (key, access_time) = row.map_err(|err| {
+                    GruntError::HostError(anyhow::anyhow!("access row error: {err}"))
+                })?;
+                let key_bytes = key.value();
+                if key_bytes.len() != 32 {
+                    continue;
+                }
+                let mut key_arr = [0_u8; 32];
+                key_arr.copy_from_slice(key_bytes);
+                let size = sizes
+                    .get(key_bytes)
+                    .map_err(|err| {
+                        GruntError::HostError(anyhow::anyhow!("size lookup failed: {err}"))
+                    })?
+                    .map(|value| value.value())
+                    .unwrap_or(0);
+                entries.push((key_arr, access_time.value(), size));
             }
-            let mut key_arr = [0_u8; 32];
-            key_arr.copy_from_slice(key_bytes);
-            let size = sizes
-                .get(key_bytes)
-                .map_err(|err| GruntError::HostError(anyhow::anyhow!("size lookup failed: {err}")))?
-                .map(|value| value.value())
-                .unwrap_or(0);
-            entries.push((key_arr, access_time.value(), size));
-        }
 
-        drop(access);
-        drop(sizes);
-        drop(read_txn);
+            entries
+            // read_txn, access, and sizes drop here
+        };
 
         entries.sort_by_key(|(_, access_time, _)| *access_time);
 
@@ -477,5 +500,36 @@ mod tests {
             .expect("store");
         let value = cache.lookup(key).expect("lookup").expect("hit");
         assert_eq!(value.0, b"artifact");
+    }
+
+    #[test]
+    fn lru_eviction_prefers_oldest_access() {
+        let root = tempdir().expect("tempdir");
+        let cache = ArtifactCache::new(root.path(), 20, None).expect("cache");
+
+        let key_a = [1_u8; 32];
+        let key_b = [2_u8; 32];
+        let key_c = [3_u8; 32];
+
+        cache
+            .store(key_a, [9_u8; 32], b"aaaaaaaaaa", &Vec::<Diagnostic>::new())
+            .expect("store a");
+        cache
+            .store(key_b, [9_u8; 32], b"bbbbbbbbbb", &Vec::<Diagnostic>::new())
+            .expect("store b");
+
+        let _ = cache.lookup(key_a).expect("touch a");
+
+        cache
+            .store(key_c, [9_u8; 32], b"cccccccccc", &Vec::<Diagnostic>::new())
+            .expect("store c");
+
+        assert!(cache.lookup(key_c).expect("lookup c").is_some());
+
+        let present = [key_a, key_b, key_c]
+            .into_iter()
+            .filter(|key| cache.lookup(*key).expect("lookup").is_some())
+            .count();
+        assert_eq!(present, 2);
     }
 }

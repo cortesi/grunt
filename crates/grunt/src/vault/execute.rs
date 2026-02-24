@@ -17,6 +17,44 @@ use crate::vault::cache::ComponentCache;
 use crate::vault::engine::EngineRuntime;
 use crate::vault::store::{StoreData, build_store};
 
+/// Resolve an `InstancePre` from the component cache, loading from the artifact
+/// cache on a miss.
+async fn resolve_instance_pre<S>(
+    engine_runtime: &EngineRuntime,
+    component_cache: &ComponentCache<S>,
+    artifact_cache: &ArtifactCache,
+    linker: Arc<Linker<StoreData<S>>>,
+    script_id: [u8; 32],
+) -> Result<Arc<wasmtime::component::InstancePre<StoreData<S>>>, GruntError>
+where
+    S: Send + Sync + 'static,
+{
+    if let Some(c) = component_cache.get(&script_id) {
+        return Ok(c);
+    }
+
+    let cache = artifact_cache.clone();
+    let lookup_result = tokio::task::spawn_blocking(move || cache.lookup(script_id))
+        .await
+        .map_err(|err| GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}")))?;
+
+    let Some((component_bytes, _warnings)) = lookup_result? else {
+        return Err(GruntError::HostError(anyhow::anyhow!(
+            "artifact not found for script {}",
+            hex::encode(script_id)
+        )));
+    };
+
+    component_cache
+        .get_or_insert_async(
+            script_id,
+            engine_runtime.engine().clone(),
+            linker,
+            component_bytes,
+        )
+        .await
+}
+
 /// Execute a compiled script by id.
 pub async fn execute_component<S, Req, Res>(
     engine_runtime: &EngineRuntime,
@@ -30,6 +68,7 @@ pub async fn execute_component<S, Req, Res>(
     wasi_policy: &WasiPolicy,
     execution_timeout: Duration,
     max_memory_bytes: usize,
+    max_table_elements: u32,
     epoch_interval: Duration,
 ) -> Result<Res, GruntError>
 where
@@ -39,31 +78,14 @@ where
 {
     let execute_start = Instant::now();
 
-    let instance_pre = if let Some(c) = component_cache.get(&script_id) {
-        c
-    } else {
-        let cache = artifact_cache.clone();
-        let lookup_result = tokio::task::spawn_blocking(move || cache.lookup(script_id))
-            .await
-            .map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}"))
-            })?;
-
-        let Some((component_bytes, _warnings)) = lookup_result? else {
-            return Err(GruntError::HostError(anyhow::anyhow!(
-                "artifact not found for script {}",
-                hex::encode(script_id)
-            )));
-        };
-        component_cache
-            .get_or_insert_async(
-                script_id,
-                engine_runtime.engine().clone(),
-                linker.clone(),
-                component_bytes,
-            )
-            .await?
-    };
+    let instance_pre = resolve_instance_pre(
+        engine_runtime,
+        component_cache,
+        artifact_cache,
+        linker,
+        script_id,
+    )
+    .await?;
 
     let mut store = build_store(
         engine_runtime.engine(),
@@ -71,6 +93,7 @@ where
         registry,
         wasi_policy,
         max_memory_bytes,
+        max_table_elements,
         execution_timeout,
         epoch_interval,
     )?;

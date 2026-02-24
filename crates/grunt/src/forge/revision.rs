@@ -103,7 +103,7 @@ fn collect_files(
     for entry in fs::read_dir(canonical)? {
         let entry = entry?;
         let child = entry.path();
-        
+
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str == "target" || name_str == ".git" {

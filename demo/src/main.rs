@@ -8,7 +8,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use grunt::config::TemplateSpec;
-use grunt::forge::cache::ArtifactCache;
 use grunt::{Grunt, GruntConfig, GruntError, WasiPolicy};
 
 #[derive(Parser, Debug)]
@@ -68,7 +67,7 @@ async fn run_cli() -> Result<ExitCode> {
         } => reset_cache(&config).await,
         Commands::Cache {
             command: CacheCommand::Info,
-        } => cache_info(&config),
+        } => cache_info(&config).await,
     }
 }
 
@@ -113,13 +112,9 @@ async fn reset_cache(config: &GruntConfig<()>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cache_info(config: &GruntConfig<()>) -> Result<ExitCode> {
-    let cache = ArtifactCache::new(
-        &config.root_dir.join("cache"),
-        config.cache_max_bytes,
-        config.cache_ttl,
-    )?;
-    let (count, bytes) = cache.stats()?;
+async fn cache_info(config: &GruntConfig<()>) -> Result<ExitCode> {
+    let grunt = Grunt::new(clone_config(config)).await?;
+    let (count, bytes) = grunt.cache_stats()?;
     println!("artifacts: {count}");
     println!("bytes: {bytes}");
     Ok(ExitCode::SUCCESS)
@@ -169,9 +164,12 @@ fn clone_config(config: &GruntConfig<()>) -> GruntConfig<()> {
         host: Box::new(()),
         execution_timeout: config.execution_timeout,
         max_memory_bytes: config.max_memory_bytes,
+        max_table_elements: config.max_table_elements,
         cache_max_bytes: config.cache_max_bytes,
         cache_ttl: config.cache_ttl,
+        max_component_cache_entries: config.max_component_cache_entries,
         epoch_interval: config.epoch_interval,
+        gc_interval: config.gc_interval,
         skip_warmup: config.skip_warmup,
     }
 }
