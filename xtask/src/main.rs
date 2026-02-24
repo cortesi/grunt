@@ -1,3 +1,5 @@
+//! Workspace automation tasks.
+
 use std::process::Command;
 
 use anyhow::{Context, Result};
@@ -40,7 +42,14 @@ fn main() -> Result<()> {
             run("cargo", &["fmt", "--all"])?;
             run(
                 "cargo",
-                &["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+                &[
+                    "clippy",
+                    "--workspace",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
             )
         }
         Commands::Test => run("cargo", &["test", "--workspace"]),

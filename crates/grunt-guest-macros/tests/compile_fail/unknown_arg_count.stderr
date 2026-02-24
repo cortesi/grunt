@@ -1,0 +1,5 @@
+error: `execute` accepts at most one argument
+ --> tests/compile_fail/unknown_arg_count.rs:2:12
+  |
+2 | fn execute(a: u32, b: u32) -> Result<u32, String> {
+  |            ^^^^^^^^^^^^^^

@@ -6,22 +6,26 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use tokio::sync::Mutex;
+
 use crate::codex;
 
-type HostFuture<'a> = Pin<Box<dyn Future<Output = Result<codex::Bytes, codex::Bytes>> + Send + 'a>>;
+type HostFuture =
+    Pin<Box<dyn Future<Output = Result<codex::Bytes, codex::Bytes>> + Send + 'static>>;
 
 trait HostHandler<S>: Send + Sync {
-    fn call<'a>(&'a self, state: &'a mut S, payload: &'a [u8]) -> HostFuture<'a>;
+    fn call(&self, state: Arc<Mutex<S>>, payload: Vec<u8>) -> HostFuture;
 }
 
 struct TypedHandler<S, F, A, R, E> {
-    handler: F,
-    _phantom: PhantomData<fn(&mut S, A) -> Result<R, E>>,
+    handler: Arc<F>,
+    _phantom: PhantomData<fn(S, A) -> Result<R, E>>,
 }
 
 impl<S, F, A, R, E> HostHandler<S> for TypedHandler<S, F, A, R, E>
 where
-    F: for<'a> Fn(&'a mut S, A) -> Pin<Box<dyn Future<Output = Result<R, E>> + Send + 'a>>
+    S: Send + 'static,
+    F: Fn(Arc<Mutex<S>>, A) -> Pin<Box<dyn Future<Output = Result<R, E>> + Send + 'static>>
         + Send
         + Sync
         + 'static,
@@ -29,14 +33,15 @@ where
     R: serde::Serialize + Send + 'static,
     E: serde::Serialize + Send + 'static,
 {
-    fn call<'a>(&'a self, state: &'a mut S, payload: &'a [u8]) -> HostFuture<'a> {
+    fn call(&self, state: Arc<Mutex<S>>, payload: Vec<u8>) -> HostFuture {
+        let handler = self.handler.clone();
         Box::pin(async move {
-            let args: A = match codex::decode(payload) {
+            let args: A = match codex::decode(&payload) {
                 Ok(args) => args,
                 Err(err) => return Err(encode_fallback(&format!("decode error: {err}"))),
             };
 
-            match (self.handler)(state, args).await {
+            match (handler)(state, args).await {
                 Ok(value) => match codex::encode(&value) {
                     Ok(bytes) => Ok(bytes),
                     Err(err) => Err(encode_fallback(&format!("encode ok error: {err}"))),
@@ -81,7 +86,10 @@ impl<S> Default for HostRegistry<S> {
     }
 }
 
-impl<S> HostRegistry<S> {
+impl<S> HostRegistry<S>
+where
+    S: Send + 'static,
+{
     /// Create an empty host registry.
     pub fn new() -> Self {
         Self::default()
@@ -90,7 +98,7 @@ impl<S> HostRegistry<S> {
     /// Register a typed host handler.
     pub fn register_typed<A, R, E, F>(&mut self, name: impl Into<String>, handler: F)
     where
-        F: for<'a> Fn(&'a mut S, A) -> Pin<Box<dyn Future<Output = Result<R, E>> + Send + 'a>>
+        F: Fn(Arc<Mutex<S>>, A) -> Pin<Box<dyn Future<Output = Result<R, E>> + Send + 'static>>
             + Send
             + Sync
             + 'static,
@@ -99,7 +107,7 @@ impl<S> HostRegistry<S> {
         E: serde::Serialize + Send + 'static,
     {
         let handler = TypedHandler::<S, F, A, R, E> {
-            handler,
+            handler: Arc::new(handler),
             _phantom: PhantomData,
         };
         self.handlers.insert(name.into(), Arc::new(handler));
@@ -110,13 +118,13 @@ impl<S> HostRegistry<S> {
         &self,
         name: &str,
         payload: &[u8],
-        state: &mut S,
+        state: Arc<Mutex<S>>,
     ) -> Result<codex::Bytes, codex::Bytes> {
         let Some(handler) = self.handlers.get(name) else {
             return Err(encode_fallback("unknown host function"));
         };
 
-        handler.call(state, payload).await
+        handler.call(state, payload.to_vec()).await
     }
 
     /// Return the number of registered handlers.
@@ -140,20 +148,28 @@ impl<S: Send + Sync + 'static> HostApi<S> for () {
 #[macro_export]
 macro_rules! register_host_fn {
     ($reg:expr, $name:expr, |$state:ident : &mut $state_ty:ty $(, $arg:ident : $arg_ty:ty )*| async move $body:block) => {{
-        let __handler = move |$state: &mut $state_ty, __args: ($($arg_ty,)*)|
-            -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = _> + Send + '_>>
+        let __handler = move |__state: ::std::sync::Arc<::tokio::sync::Mutex<$state_ty>>, __args: ($($arg_ty,)*)|
+            -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = _> + Send>>
         {
             let ($($arg,)*) = __args;
-            Box::pin(async move $body)
+            Box::pin(async move {
+                let mut __guard = __state.lock().await;
+                let $state: &mut $state_ty = &mut *__guard;
+                $body
+            })
         };
         $reg.register_typed($name, __handler);
     }};
     ($reg:expr, $name:expr, |$state:ident : &mut $state_ty:ty $(, $arg:ident : $arg_ty:ty )*| $body:expr) => {{
-        let __handler = move |$state: &mut $state_ty, __args: ($($arg_ty,)*)|
-            -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = _> + Send + '_>>
+        let __handler = move |__state: ::std::sync::Arc<::tokio::sync::Mutex<$state_ty>>, __args: ($($arg_ty,)*)|
+            -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = _> + Send>>
         {
             let ($($arg,)*) = __args;
-            Box::pin(async move { $body })
+            Box::pin(async move {
+                let mut __guard = __state.lock().await;
+                let $state: &mut $state_ty = &mut *__guard;
+                $body
+            })
         };
         $reg.register_typed($name, __handler);
     }};
@@ -161,6 +177,8 @@ macro_rules! register_host_fn {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[tokio::test]
@@ -172,13 +190,14 @@ mod tests {
         });
 
         let payload = codex::encode(&(5_u64,)).expect("encode");
-        let mut state = 10_u64;
+        let state = Arc::new(Mutex::new(10_u64));
         let bytes = registry
-            .dispatch("add", &payload, &mut state)
+            .dispatch("add", &payload, state.clone())
             .await
             .expect("ok bytes");
         let value: u64 = codex::decode(&bytes).expect("decode");
         assert_eq!(value, 15);
+        assert_eq!(*state.lock().await, 15);
     }
 
     #[test]

@@ -1,0 +1,5 @@
+error: `execute` must return `Result<Res, Err>` or no return type
+ --> tests/compile_fail/wrong_return_type.rs:2:25
+  |
+2 | fn execute(req: u32) -> u32 {
+  |                         ^^^

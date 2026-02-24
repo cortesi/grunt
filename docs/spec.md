@@ -1175,6 +1175,23 @@ log entries without high-cardinality label explosion).
   recursion/stack overflow, host function panic.
 - Performance harness: cold build, warm build, cache hit, instantiation, call latency.
 
+## Implementation Notes (Current)
+
+The current implementation follows this spec with these concrete, intentional details:
+
+- Guest scripts are compiled as an included module (`include!("script.rs")`) with
+  `use crate::prelude as prelude;` injected by the generated `src/lib.rs`, so script fixtures can
+  continue to use `use prelude::*`.
+- `#[grunt_guest::main]` and `declare_host_fns!` bind against the generated `wit/` directory in
+  the template workspace. The template manifest includes a direct `wit-bindgen` dependency to
+  satisfy generated code paths.
+- Host dispatch uses an internal `Arc<tokio::sync::Mutex<S>>` state carrier so async host
+  closures can safely hold mutable state across `await` points while preserving the
+  `register_host_fn!(..., |state: &mut S, ...| ...)` surface API.
+- On current Wasmtime behavior, epoch interruption can surface as a generic trap backtrace. The
+  runtime maps known interrupt/deadline messages to `GruntError::Timeout`, and other interruption
+  forms are currently reported as `GruntError::Trap`.
+
 ## Open Questions Checklist
 
 - [ ] **Artifact size benchmark:** measure a realistic `wasm32-wasip2` component with serde +

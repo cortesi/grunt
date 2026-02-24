@@ -1,0 +1,197 @@
+//! rustc diagnostic parsing.
+
+use cargo_metadata::diagnostic::DiagnosticLevel as CargoDiagnosticLevel;
+use cargo_metadata::{CompilerMessage, Message};
+
+use crate::error::{
+    CodeFrame, CompileReport, Diagnostic, DiagnosticLevel, DiagnosticSpan, DiagnosticSummary,
+    RawOutput, ToolchainInfo,
+};
+
+/// Parsed output from a cargo build stream.
+#[derive(Debug, Clone)]
+pub struct ParsedDiagnostics {
+    /// Compiler warnings extracted from build messages.
+    pub warnings: Vec<Diagnostic>,
+    /// Compile report when build failed.
+    pub report: Option<CompileReport>,
+}
+
+/// Parse cargo JSON output into normalized diagnostics.
+pub fn parse(
+    stdout: &str,
+    stderr: &str,
+    toolchain: &ToolchainInfo,
+    success: bool,
+) -> ParsedDiagnostics {
+    let mut diagnostics = Vec::new();
+    let mut build_success = success;
+
+    for message in Message::parse_stream(stdout.as_bytes()) {
+        let Ok(message) = message else {
+            continue;
+        };
+
+        match message {
+            Message::CompilerMessage(CompilerMessage { message, .. }) => {
+                diagnostics.push(convert_diagnostic(message));
+            }
+            Message::BuildFinished(result) => {
+                build_success = result.success;
+            }
+            _ => {}
+        }
+    }
+
+    if diagnostics.is_empty() {
+        parse_fallback_lines(stdout, &mut diagnostics, &mut build_success);
+    }
+
+    let summary = DiagnosticSummary {
+        errors: diagnostics
+            .iter()
+            .filter(|d| matches!(d.level, DiagnosticLevel::Error))
+            .count() as u32,
+        warnings: diagnostics
+            .iter()
+            .filter(|d| matches!(d.level, DiagnosticLevel::Warning))
+            .count() as u32,
+    };
+
+    let report = if build_success && summary.errors == 0 {
+        None
+    } else {
+        Some(CompileReport {
+            schema_version: 1,
+            toolchain: toolchain.clone(),
+            diagnostics: diagnostics.clone(),
+            summary,
+            raw: RawOutput {
+                stderr: stderr.to_owned(),
+                stdout: stdout.to_owned(),
+            },
+        })
+    };
+
+    let warnings = diagnostics
+        .into_iter()
+        .filter(|d| matches!(d.level, DiagnosticLevel::Warning))
+        .collect();
+
+    ParsedDiagnostics { warnings, report }
+}
+
+fn convert_diagnostic(message: cargo_metadata::diagnostic::Diagnostic) -> Diagnostic {
+    let spans = message
+        .spans
+        .into_iter()
+        .map(|span| {
+            let code_frame = if span.text.is_empty() {
+                None
+            } else {
+                Some(CodeFrame {
+                    start_line: to_u32(span.line_start),
+                    lines: span
+                        .text
+                        .into_iter()
+                        .map(|line| format!("{} | {}", line.highlight_start, line.text))
+                        .collect(),
+                })
+            };
+
+            DiagnosticSpan {
+                file: span.file_name,
+                line_start: to_u32(span.line_start),
+                column_start: to_u32(span.column_start),
+                line_end: to_u32(span.line_end),
+                column_end: to_u32(span.column_end),
+                label: span.label,
+                is_primary: span.is_primary,
+                code_frame,
+            }
+        })
+        .collect();
+
+    Diagnostic {
+        level: map_level(message.level),
+        code: message.code.map(|code| code.code),
+        message: message.message,
+        spans,
+        rendered: message.rendered,
+    }
+}
+
+fn map_level(level: CargoDiagnosticLevel) -> DiagnosticLevel {
+    match level {
+        CargoDiagnosticLevel::Error
+        | CargoDiagnosticLevel::Ice
+        | CargoDiagnosticLevel::FailureNote => DiagnosticLevel::Error,
+        CargoDiagnosticLevel::Warning => DiagnosticLevel::Warning,
+        CargoDiagnosticLevel::Note => DiagnosticLevel::Note,
+        CargoDiagnosticLevel::Help => DiagnosticLevel::Help,
+        _ => DiagnosticLevel::Note,
+    }
+}
+
+fn to_u32(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+fn parse_fallback_lines(stdout: &str, diagnostics: &mut Vec<Diagnostic>, build_success: &mut bool) {
+    for line in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+
+        match json.get("reason").and_then(serde_json::Value::as_str) {
+            Some("compiler-message") => {
+                let Some(message) = json.get("message").cloned() else {
+                    continue;
+                };
+                let Ok(message) =
+                    serde_json::from_value::<cargo_metadata::diagnostic::Diagnostic>(message)
+                else {
+                    continue;
+                };
+                diagnostics.push(convert_diagnostic(message));
+            }
+            Some("build-finished") => {
+                if let Some(success) = json.get("success").and_then(serde_json::Value::as_bool) {
+                    *build_success = success;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::error::ToolchainInfo;
+
+    use super::parse;
+
+    #[test]
+    fn parses_known_error_payload() {
+        let stdout = r#"{"reason":"compiler-message","message":{"message":"mismatched types","code":{"code":"E0308","explanation":null},"level":"error","spans":[{"file_name":"src/script.rs","byte_start":0,"byte_end":1,"line_start":1,"line_end":1,"column_start":1,"column_end":2,"is_primary":true,"text":[],"label":"expected","suggested_replacement":null,"suggestion_applicability":null,"expansion":null}],"children":[],"rendered":null}}
+{"reason":"build-finished","success":false}
+"#;
+        let parsed = parse(
+            stdout,
+            "",
+            &ToolchainInfo {
+                rustc: "rustc".to_owned(),
+                cargo: "cargo".to_owned(),
+            },
+            false,
+        );
+        let report = parsed.report.expect("report");
+        assert_eq!(report.diagnostics[0].code.as_deref(), Some("E0308"));
+        assert_eq!(report.diagnostics[0].spans[0].file, "src/script.rs");
+        assert_ne!(report.diagnostics[0].spans[0].line_start, 0);
+    }
+}

@@ -1,0 +1,117 @@
+//! Wasmtime engine lifecycle.
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use wasmtime::{Cache, CacheConfig, Config, Engine};
+
+use crate::error::GruntError;
+
+/// Engine runtime with epoch ticker.
+#[derive(Debug)]
+pub struct EngineRuntime {
+    engine: Engine,
+    stop: Arc<AtomicBool>,
+    epoch_counter: Arc<AtomicU64>,
+    ticker: Option<thread::JoinHandle<()>>,
+}
+
+impl EngineRuntime {
+    /// Create a configured engine runtime.
+    pub fn new(root_dir: &Path, epoch_interval: Duration) -> Result<Self, GruntError> {
+        let mut config = Config::new();
+        config.async_support(true);
+        config.wasm_component_model(true);
+        config.epoch_interruption(true);
+
+        let cache_dir = root_dir.join("cache").join("wasmtime");
+        fs::create_dir_all(&cache_dir).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!(
+                "failed to create wasmtime cache dir {}: {err}",
+                cache_dir.display()
+            ))
+        })?;
+        let cache_dir = cache_dir.canonicalize().map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!(
+                "failed to canonicalize wasmtime cache dir {}: {err}",
+                cache_dir.display()
+            ))
+        })?;
+
+        let mut cache_config = CacheConfig::new();
+        cache_config.with_directory(cache_dir);
+        let cache = Cache::new(cache_config)
+            .map_err(|err| GruntError::HostError(anyhow::anyhow!("cache init failed: {err}")))?;
+        config.cache(Some(cache));
+
+        let engine = Engine::new(&config)
+            .map_err(|err| GruntError::HostError(anyhow::anyhow!("engine init failed: {err}")))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let epoch_counter = Arc::new(AtomicU64::new(0));
+
+        let thread_engine = engine.clone();
+        let thread_stop = stop.clone();
+        let thread_counter = epoch_counter.clone();
+        let ticker = thread::Builder::new()
+            .name("grunt-epoch-ticker".to_owned())
+            .spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    thread_engine.increment_epoch();
+                    thread_counter.fetch_add(1, Ordering::Relaxed);
+                    thread::sleep(epoch_interval);
+                }
+            })
+            .map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("failed to spawn ticker: {err}"))
+            })?;
+
+        Ok(Self {
+            engine,
+            stop,
+            epoch_counter,
+            ticker: Some(ticker),
+        })
+    }
+
+    /// Shared engine reference.
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    /// Number of ticker increments observed.
+    pub fn epoch_count(&self) -> u64 {
+        self.epoch_counter.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for EngineRuntime {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.ticker.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+    use std::time::Duration;
+
+    use tempfile::tempdir;
+
+    use super::EngineRuntime;
+
+    #[test]
+    fn ticker_advances() {
+        let root = tempdir().expect("tempdir");
+        let engine = EngineRuntime::new(root.path(), Duration::from_millis(10)).expect("engine");
+        thread::sleep(Duration::from_millis(50));
+        assert!(engine.epoch_count() >= 1);
+    }
+}

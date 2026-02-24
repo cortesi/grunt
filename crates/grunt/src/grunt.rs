@@ -1,0 +1,541 @@
+//! Main Grunt runtime type.
+
+use std::fmt::{Debug, Display, Formatter};
+use std::fs::{self, File, OpenOptions};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use fs2::FileExt;
+use sha2::{Digest, Sha256};
+use tokio::process::Command;
+use tokio::time::{Duration, MissedTickBehavior};
+
+use crate::config::{ExecuteLimits, GruntConfig, WorkspaceMode};
+use crate::error::{Diagnostic, GruntError, ToolchainInfo};
+use crate::forge::cache::ArtifactCache;
+use crate::forge::compile::compile_workspace;
+use crate::forge::pool::{FixedWorkspacePool, OwnedSlot, SharedSource};
+use crate::forge::revision;
+use crate::forge::template;
+use crate::forge::validate;
+use crate::host::HostRegistry;
+use crate::vault::cache::ComponentCache;
+use crate::vault::engine::EngineRuntime;
+use crate::vault::execute::execute_component;
+
+#[derive(Debug, Clone)]
+enum WorkspacePoolState {
+    Fixed(FixedWorkspacePool),
+    Shared(SharedSource),
+}
+
+impl WorkspacePoolState {
+    async fn acquire(&self) -> Result<OwnedSlot, GruntError> {
+        match self {
+            Self::Fixed(pool) => pool.acquire().await,
+            Self::Shared(shared) => Ok(shared.acquire().await),
+        }
+    }
+}
+
+struct RuntimeState<S> {
+    config: Arc<GruntConfig<S>>,
+    revision: [u8; 32],
+    revision_hex: String,
+    toolchain: ToolchainInfo,
+    pool: WorkspacePoolState,
+    cache: Arc<ArtifactCache>,
+    component_cache: ComponentCache,
+    host_registry: Arc<HostRegistry<S>>,
+    engine: Arc<EngineRuntime>,
+}
+
+impl<S> std::fmt::Debug for RuntimeState<S> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeState")
+            .field("revision_hex", &self.revision_hex)
+            .field("toolchain", &self.toolchain)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Stable script identity derived from cache key.
+#[derive(Clone, Copy, Eq, PartialEq, Hash)]
+pub struct ScriptId(pub(crate) [u8; 32]);
+
+impl ScriptId {
+    /// Borrow raw bytes.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Lowercase hex string.
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.0)
+    }
+}
+
+impl Display for ScriptId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.to_hex())
+    }
+}
+
+impl Debug for ScriptId {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        let hex = self.to_hex();
+        write!(f, "{}", &hex[..8])
+    }
+}
+
+/// Compiled script handle.
+pub struct CompiledScript<S> {
+    /// Script identity.
+    pub id: ScriptId,
+    /// Hash of component bytes.
+    pub component_hash: [u8; 32],
+    /// Compiler warnings.
+    pub warnings: Vec<Diagnostic>,
+    runtime: Arc<RuntimeState<S>>,
+}
+
+impl<S> Clone for CompiledScript<S> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            component_hash: self.component_hash,
+            warnings: self.warnings.clone(),
+            runtime: self.runtime.clone(),
+        }
+    }
+}
+
+impl<S> std::fmt::Debug for CompiledScript<S> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledScript")
+            .field("id", &self.id)
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+/// Typed prepared script handle.
+pub struct PreparedScript<S, Req, Res> {
+    /// Script identity.
+    pub id: ScriptId,
+    runtime: Arc<RuntimeState<S>>,
+    _phantom: std::marker::PhantomData<fn(Req) -> Res>,
+}
+
+impl<S, Req, Res> Clone for PreparedScript<S, Req, Res> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            runtime: self.runtime.clone(),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+
+/// Main Grunt runtime.
+pub struct Grunt<S> {
+    runtime: Arc<RuntimeState<S>>,
+    lock_file: Option<File>,
+    gc_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl<S: Send + Sync + 'static> Grunt<S> {
+    /// Initialize a Grunt instance.
+    pub async fn new(config: GruntConfig<S>) -> Result<Self, GruntError> {
+        fs::create_dir_all(&config.root_dir).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!("failed to create root_dir: {err}"))
+        })?;
+        fs::create_dir_all(config.root_dir.join("cache")).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!("failed to create cache dir: {err}"))
+        })?;
+        fs::create_dir_all(config.root_dir.join("workspace")).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!("failed to create workspace dir: {err}"))
+        })?;
+
+        let toolchain = check_toolchain().await?;
+
+        let lock_path = config.root_dir.join("grunt.lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!(
+                    "failed to open lock file {}: {err}",
+                    lock_path.display()
+                ))
+            })?;
+        lock_file.try_lock_exclusive().map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!(
+                "failed to acquire lock file {} (another process may be using this root_dir): {err}",
+                lock_path.display()
+            ))
+        })?;
+
+        let revision = revision::compute(&config, &toolchain.rustc)?;
+        let revision_hex = revision::to_hex(&revision);
+
+        let template_dir = config.root_dir.join("workspace/template");
+        let startup_marker = config.root_dir.join("cache/startup-revision");
+        let marker_value = fs::read_to_string(&startup_marker).ok();
+
+        let grunt_guest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../grunt-guest")
+            .canonicalize()
+            .map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("failed to resolve grunt-guest path: {err}"))
+            })?;
+
+        if marker_value.as_deref() != Some(revision_hex.as_str()) || !template_dir.exists() {
+            template::generate_template(&config.template, &template_dir, &grunt_guest_path)?;
+            fs::write(&startup_marker, &revision_hex).map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!(
+                    "failed to write startup marker {}: {err}",
+                    startup_marker.display()
+                ))
+            })?;
+        }
+
+        cargo_fetch(&template_dir).await?;
+
+        let pool = match config.workspace_mode {
+            WorkspaceMode::FixedPool => WorkspacePoolState::Fixed(FixedWorkspacePool::new(
+                &config.root_dir,
+                &template_dir,
+                &revision_hex,
+                config.max_concurrent_builds,
+            )?),
+            WorkspaceMode::SharedSource => {
+                WorkspacePoolState::Shared(SharedSource::new(template_dir))
+            }
+        };
+
+        let cache = Arc::new(ArtifactCache::new(
+            &config.root_dir.join("cache"),
+            config.cache_max_bytes,
+            config.cache_ttl,
+        )?);
+
+        let mut host_registry = HostRegistry::new();
+        config.host.register(&mut host_registry).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!("host registration failed: {err}"))
+        })?;
+
+        let engine = Arc::new(EngineRuntime::new(&config.root_dir, config.epoch_interval)?);
+
+        let config = Arc::new(config);
+        let runtime = Arc::new(RuntimeState {
+            config: config.clone(),
+            revision,
+            revision_hex,
+            toolchain,
+            pool,
+            cache: cache.clone(),
+            component_cache: ComponentCache::default(),
+            host_registry: Arc::new(host_registry),
+            engine,
+        });
+
+        let gc_task = Some(spawn_gc_task(runtime.clone()));
+
+        let grunt = Self {
+            runtime,
+            lock_file: Some(lock_file),
+            gc_task,
+        };
+
+        if !grunt.runtime.config.skip_warmup {
+            let warmup = "use prelude::*;\n\n#[grunt_guest::main]\nfn execute() -> Result<(), String> { Ok(()) }\n";
+            let _ = grunt.prepare(warmup).await?;
+        }
+
+        Ok(grunt)
+    }
+
+    /// Compile a script or return a cache hit.
+    pub async fn prepare(
+        &self,
+        source: impl Into<String>,
+    ) -> Result<CompiledScript<S>, GruntError> {
+        let source = source.into();
+        let build_start = Instant::now();
+        validate::validate_source(&source, &self.runtime.config.template.compile_policy)?;
+
+        let cache_key = compute_cache_key(&source, self.runtime.revision);
+
+        if let Some((component_bytes, warnings)) = self.runtime.cache.lookup(cache_key)? {
+            let component_hash: [u8; 32] = Sha256::digest(&component_bytes).into();
+            tracing::info!(
+                phase = "lookup",
+                result = "success",
+                duration_ms = build_start.elapsed().as_millis() as u64,
+                script_id = %ScriptId(cache_key),
+                "grunt.build.duration_ms"
+            );
+            return Ok(CompiledScript {
+                id: ScriptId(cache_key),
+                component_hash,
+                warnings,
+                runtime: self.runtime.clone(),
+            });
+        }
+
+        let slot = self.runtime.pool.acquire().await?;
+        let script_path = slot.path().join("src/script.rs");
+        tokio::fs::write(&script_path, &source)
+            .await
+            .map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!(
+                    "failed to write script source to {}: {err}",
+                    script_path.display()
+                ))
+            })?;
+
+        let compile_output = match compile_workspace(
+            slot.path(),
+            &self.runtime.config.template.compile_policy,
+            &self.runtime.toolchain,
+        )
+        .await
+        {
+            Ok(output) => output,
+            Err(err) => {
+                tracing::info!(
+                    phase = "build",
+                    result = "error",
+                    duration_ms = build_start.elapsed().as_millis() as u64,
+                    script_id = %ScriptId(cache_key),
+                    "grunt.build.duration_ms"
+                );
+                return Err(err);
+            }
+        };
+
+        let component_hash: [u8; 32] = Sha256::digest(&compile_output.component).into();
+
+        self.runtime.cache.store(
+            cache_key,
+            self.runtime.revision,
+            &compile_output.component,
+            &compile_output.warnings,
+        )?;
+
+        tracing::info!(
+            phase = "build",
+            result = "success",
+            duration_ms = build_start.elapsed().as_millis() as u64,
+            script_id = %ScriptId(cache_key),
+            "grunt.build.duration_ms"
+        );
+
+        Ok(CompiledScript {
+            id: ScriptId(cache_key),
+            component_hash,
+            warnings: compile_output.warnings,
+            runtime: self.runtime.clone(),
+        })
+    }
+}
+
+impl<S> Drop for Grunt<S> {
+    fn drop(&mut self) {
+        if let Some(task) = self.gc_task.take() {
+            task.abort();
+        }
+
+        let _ = self.lock_file.take();
+    }
+}
+
+impl<S> CompiledScript<S> {
+    /// Bind a compiled script to concrete types.
+    pub fn bind<Req, Res>(&self) -> PreparedScript<S, Req, Res>
+    where
+        Req: serde::Serialize + 'static,
+        Res: serde::de::DeserializeOwned + 'static,
+        S: Send + Sync + 'static,
+    {
+        PreparedScript {
+            id: self.id,
+            runtime: self.runtime.clone(),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<S, Req, Res> PreparedScript<S, Req, Res>
+where
+    S: Send + Sync + 'static,
+    Req: serde::Serialize,
+    Res: serde::de::DeserializeOwned,
+{
+    /// Execute with default limits.
+    pub async fn execute(&self, req: Req, host_state: S) -> Result<Res, GruntError> {
+        self.execute_with_limits(req, host_state, ExecuteLimits::default())
+            .await
+    }
+
+    /// Execute with per-call overrides.
+    pub async fn execute_with_limits(
+        &self,
+        req: Req,
+        host_state: S,
+        limits: ExecuteLimits,
+    ) -> Result<Res, GruntError> {
+        let timeout = limits
+            .execution_timeout
+            .unwrap_or(self.runtime.config.execution_timeout)
+            .min(self.runtime.config.execution_timeout);
+        let max_memory_bytes = limits
+            .max_memory_bytes
+            .unwrap_or(self.runtime.config.max_memory_bytes)
+            .min(self.runtime.config.max_memory_bytes);
+
+        execute_component(
+            &self.runtime.engine,
+            &self.runtime.component_cache,
+            &self.runtime.cache,
+            self.runtime.host_registry.clone(),
+            self.id.0,
+            req,
+            host_state,
+            &self.runtime.config.wasi_policy,
+            timeout,
+            max_memory_bytes,
+            self.runtime.config.epoch_interval,
+        )
+        .await
+    }
+}
+
+async fn check_toolchain() -> Result<ToolchainInfo, GruntError> {
+    let rustc = command_stdout("rustc", &["--version"]).await?;
+    let cargo = command_stdout("cargo", &["--version"]).await?;
+
+    let targets = command_stdout("rustup", &["target", "list", "--installed"]).await?;
+    if !targets.lines().any(|line| line.trim() == "wasm32-wasip2") {
+        return Err(GruntError::HostError(anyhow::anyhow!(
+            "wasm32-wasip2 target missing; run: rustup target add wasm32-wasip2"
+        )));
+    }
+
+    Ok(ToolchainInfo { rustc, cargo })
+}
+
+async fn cargo_fetch(template_dir: &Path) -> Result<(), GruntError> {
+    let manifest = template_dir.join("Cargo.toml");
+    let output = Command::new("cargo")
+        .arg("fetch")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .output()
+        .await
+        .map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!("failed to run cargo fetch: {err}"))
+        })?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(GruntError::HostError(anyhow::anyhow!(
+            "cargo fetch failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )))
+    }
+}
+
+async fn command_stdout(program: &str, args: &[&str]) -> Result<String, GruntError> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .await
+        .map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!("failed to run `{program}`: {err}"))
+        })?;
+
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        Err(GruntError::HostError(anyhow::anyhow!(
+            "`{program}` failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )))
+    }
+}
+
+fn compute_cache_key(source: &str, revision: [u8; 32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(source.as_bytes());
+    hasher.update(revision);
+    hasher.finalize().into()
+}
+
+fn spawn_gc_task<S: Send + Sync + 'static>(
+    runtime: Arc<RuntimeState<S>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        cleanup_stale_revisions(&runtime).ok();
+
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            interval.tick().await;
+            cleanup_stale_revisions(&runtime).ok();
+        }
+    })
+}
+
+fn cleanup_stale_revisions<S>(runtime: &Arc<RuntimeState<S>>) -> Result<(), GruntError> {
+    let pool_root = runtime.config.root_dir.join("workspace").join("pool");
+
+    if pool_root.exists() {
+        for entry in fs::read_dir(&pool_root).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!("failed to scan pool root: {err}"))
+        })? {
+            let entry = entry.map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("pool root entry error: {err}"))
+            })?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name != runtime.revision_hex {
+                let _ = fs::remove_dir_all(path);
+            }
+        }
+    }
+
+    let stale = runtime.cache.stale_keys_for_revision(runtime.revision)?;
+    for key in stale {
+        runtime.cache.remove_key(key)?;
+        runtime.component_cache.remove(&key);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScriptId;
+
+    #[test]
+    fn script_id_formats() {
+        let id = ScriptId([0xab; 32]);
+        assert_eq!(
+            format!("{id}"),
+            "abababababababababababababababababababababababababababababababab"
+        );
+        assert_eq!(format!("{id:?}"), "abababab");
+    }
+}

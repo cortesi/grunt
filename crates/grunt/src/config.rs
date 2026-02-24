@@ -255,11 +255,7 @@ mod tests {
 
     #[test]
     fn defaults_are_strict() {
-        let cfg = GruntConfig::<()>::new(
-            PathBuf::from("."),
-            TemplateSpec::default(),
-            Box::new(()),
-        );
+        let cfg = GruntConfig::<()>::new(PathBuf::from("."), TemplateSpec::default(), Box::new(()));
         assert!(cfg.template.compile_policy.forbid_unsafe);
     }
 }

@@ -1,0 +1,59 @@
+//! In-memory component cache.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use wasmtime::Engine;
+use wasmtime::component::Component;
+
+use crate::error::GruntError;
+
+/// Shared in-memory component cache.
+#[derive(Default, Clone)]
+pub struct ComponentCache {
+    inner: Arc<Mutex<HashMap<[u8; 32], Arc<Component>>>>,
+}
+
+impl std::fmt::Debug for ComponentCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self.inner.lock().map_or(0, |cache| cache.len());
+        f.debug_struct("ComponentCache")
+            .field("entries", &len)
+            .finish()
+    }
+}
+
+impl ComponentCache {
+    /// Load a component from cache or create it from bytes.
+    pub fn get_or_insert(
+        &self,
+        key: [u8; 32],
+        engine: &Engine,
+        bytes: &[u8],
+    ) -> Result<Arc<Component>, GruntError> {
+        if let Some(existing) = self.inner.lock().expect("cache lock").get(&key) {
+            return Ok(existing.clone());
+        }
+
+        let component = Arc::new(Component::new(engine, bytes).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!("failed to deserialize component: {err}"))
+        })?);
+
+        self.inner
+            .lock()
+            .expect("cache lock")
+            .insert(key, component.clone());
+
+        Ok(component)
+    }
+
+    /// Drop one component from in-memory cache.
+    pub fn remove(&self, key: &[u8; 32]) {
+        let _ = self.inner.lock().expect("cache lock").remove(key);
+    }
+
+    /// Clear in-memory cache.
+    pub fn clear(&self) {
+        self.inner.lock().expect("cache lock").clear();
+    }
+}

@@ -1,0 +1,273 @@
+//! Template workspace generation.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::config::{DependencySource, TemplateSpec};
+use crate::error::GruntError;
+
+/// Internal WIT world used by Grunt.
+pub const GRUNT_RUNTIME_WIT: &str = include_str!("../../wit/grunt-runtime.wit");
+
+/// Generate a template workspace at `dest_dir`.
+pub fn generate_template(
+    spec: &TemplateSpec,
+    dest_dir: &Path,
+    grunt_guest_path: &Path,
+) -> Result<(), GruntError> {
+    if dest_dir.exists() {
+        fs::remove_dir_all(dest_dir).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!("failed to remove old template: {err}"))
+        })?;
+    }
+
+    fs::create_dir_all(dest_dir.join("src")).map_err(|err| {
+        GruntError::HostError(anyhow::anyhow!("failed to create template src dir: {err}"))
+    })?;
+    fs::create_dir_all(dest_dir.join("wit")).map_err(|err| {
+        GruntError::HostError(anyhow::anyhow!("failed to create template wit dir: {err}"))
+    })?;
+    fs::create_dir_all(dest_dir.join(".cargo")).map_err(|err| {
+        GruntError::HostError(anyhow::anyhow!(
+            "failed to create template cargo dir: {err}"
+        ))
+    })?;
+
+    fs::write(
+        dest_dir.join("Cargo.toml"),
+        render_cargo_toml(spec, grunt_guest_path),
+    )
+    .map_err(|err| GruntError::HostError(anyhow::anyhow!("failed to write Cargo.toml: {err}")))?;
+
+    fs::write(dest_dir.join("src/lib.rs"), render_lib_rs(spec)).map_err(|err| {
+        GruntError::HostError(anyhow::anyhow!("failed to write src/lib.rs: {err}"))
+    })?;
+
+    fs::write(dest_dir.join("src/prelude.rs"), render_prelude_rs(spec)).map_err(|err| {
+        GruntError::HostError(anyhow::anyhow!("failed to write src/prelude.rs: {err}"))
+    })?;
+
+    fs::write(
+        dest_dir.join("src/script.rs"),
+        "// script placeholder\nuse prelude::*;\n\n#[grunt_guest::main]\nfn execute() -> Result<(), String> {\n    Ok(())\n}\n",
+    )
+    .map_err(|err| {
+        GruntError::HostError(anyhow::anyhow!("failed to write src/script.rs: {err}"))
+    })?;
+
+    fs::write(dest_dir.join("wit/grunt-runtime.wit"), GRUNT_RUNTIME_WIT)
+        .map_err(|err| GruntError::HostError(anyhow::anyhow!("failed to write wit file: {err}")))?;
+
+    for (relative, content) in &spec.helpers_src {
+        let path = dest_dir.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!(
+                    "failed to create helper parent dir {}: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        fs::write(&path, content).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!(
+                "failed to write helper {}: {err}",
+                path.display()
+            ))
+        })?;
+    }
+
+    let cargo_config = if spec.compile_policy.threads_disabled {
+        "[target.wasm32-wasip2]\nrustflags = [\"-C\", \"target-feature=-atomics\"]\n"
+    } else {
+        ""
+    };
+    fs::write(dest_dir.join(".cargo/config.toml"), cargo_config).map_err(|err| {
+        GruntError::HostError(anyhow::anyhow!("failed to write .cargo/config.toml: {err}"))
+    })?;
+
+    generate_lockfile(dest_dir)
+}
+
+fn render_cargo_toml(spec: &TemplateSpec, grunt_guest_path: &Path) -> String {
+    let mut out = String::new();
+    out.push_str("[package]\n");
+    out.push_str("name = \"grunt-script\"\n");
+    out.push_str("version = \"0.1.0\"\n");
+    out.push_str("edition = \"2024\"\n\n");
+
+    out.push_str("[workspace]\n\n");
+
+    out.push_str("[lib]\ncrate-type = [\"cdylib\"]\n\n");
+
+    out.push_str("[dependencies]\n");
+    out.push_str(&format!(
+        "grunt-guest = {{ path = \"{}\" }}\n",
+        grunt_guest_path.display()
+    ));
+    out.push_str("wit-bindgen = \"0.53.1\"\n");
+
+    for dep in &spec.dependencies {
+        let mut pieces = vec![format!("version = \"{}\"", dep.version)];
+        if let Some(fragment) = dep.source.cargo_fragment() {
+            pieces.push(fragment);
+        }
+        if !dep.features.is_empty() {
+            let features = dep
+                .features
+                .iter()
+                .map(|feature| format!("\"{feature}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            pieces.push(format!("features = [{features}]"));
+        }
+
+        if matches!(dep.source, DependencySource::CratesIo) {
+            let parts = pieces
+                .into_iter()
+                .filter(|part| !part.starts_with("path =") && !part.starts_with("git ="))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("{} = {{ {parts} }}\n", dep.name));
+        } else {
+            let parts = pieces.join(", ");
+            out.push_str(&format!("{} = {{ {parts} }}\n", dep.name));
+        }
+    }
+
+    out.push_str("\n[profile.dev]\nopt-level = 1\ndebug = 1\nlto = false\n");
+    if spec.compile_policy.panic_abort {
+        out.push_str("panic = \"abort\"\n");
+    }
+
+    out
+}
+
+fn render_lib_rs(spec: &TemplateSpec) -> String {
+    let mut out = String::new();
+    out.push_str("pub mod prelude;\n");
+    out.push_str("pub use prelude::*;\n\n");
+
+    for module in helper_modules(spec) {
+        if module != "script" && module != "prelude" {
+            out.push_str(&format!("pub mod {module};\n"));
+        }
+    }
+
+    out.push_str("mod script {\n");
+    out.push_str("    use crate::prelude as prelude;\n");
+    out.push_str("    include!(\"script.rs\");\n");
+    out.push_str("}\n");
+    out
+}
+
+fn render_prelude_rs(spec: &TemplateSpec) -> String {
+    let mut out = String::new();
+    for dep in &spec.dependencies {
+        out.push_str(&format!("pub use {}::*;\n", dep.name.replace('-', "_")));
+    }
+
+    for module in helper_modules(spec) {
+        if module != "script" && module != "prelude" {
+            out.push_str(&format!("pub use crate::{module}::*;\n"));
+        }
+    }
+
+    out
+}
+
+fn helper_modules(spec: &TemplateSpec) -> BTreeSet<String> {
+    let mut modules = BTreeSet::new();
+    for path in spec.helpers_src.keys() {
+        if let Some(module) = helper_module_name(path) {
+            modules.insert(module);
+        }
+    }
+    modules
+}
+
+fn helper_module_name(path: &Path) -> Option<String> {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    if !normalized.starts_with("src/") || !normalized.ends_with(".rs") {
+        return None;
+    }
+    let stem = PathBuf::from(normalized)
+        .file_stem()?
+        .to_string_lossy()
+        .replace('-', "_");
+    Some(stem)
+}
+
+fn generate_lockfile(dest_dir: &Path) -> Result<(), GruntError> {
+    let manifest = dest_dir.join("Cargo.toml");
+    let output = Command::new("cargo")
+        .arg("generate-lockfile")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .output()
+        .map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!(
+                "failed to run cargo generate-lockfile: {err}"
+            ))
+        })?;
+
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(GruntError::HostError(anyhow::anyhow!(
+            "cargo generate-lockfile failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use tempfile::tempdir;
+
+    use crate::config::{CompilePolicy, Dependency, DependencySource, TemplateSpec};
+
+    use super::generate_template;
+
+    #[test]
+    fn writes_expected_files() {
+        let tmp = tempdir().expect("temp dir");
+        let grunt_guest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../grunt-guest")
+            .canonicalize()
+            .expect("resolve grunt-guest path");
+        let mut helpers = HashMap::new();
+        helpers.insert(
+            PathBuf::from("src/helpers.rs"),
+            "pub fn helper() -> u32 { 7 }".to_owned(),
+        );
+
+        let spec = TemplateSpec {
+            dependencies: vec![Dependency {
+                name: "serde".to_owned(),
+                version: "1".to_owned(),
+                source: DependencySource::CratesIo,
+                features: vec!["derive".to_owned()],
+            }],
+            helpers_src: helpers,
+            compile_policy: CompilePolicy::default(),
+        };
+
+        generate_template(&spec, tmp.path(), &grunt_guest_path).expect("generate");
+
+        assert!(tmp.path().join("Cargo.toml").exists());
+        assert!(tmp.path().join("Cargo.lock").exists());
+        assert!(tmp.path().join("src/lib.rs").exists());
+        assert!(tmp.path().join("src/prelude.rs").exists());
+        assert!(tmp.path().join("wit/grunt-runtime.wit").exists());
+        assert!(tmp.path().join("src/helpers.rs").exists());
+
+        let cargo = fs::read_to_string(tmp.path().join("Cargo.toml")).expect("cargo toml");
+        assert!(cargo.contains("serde"));
+    }
+}

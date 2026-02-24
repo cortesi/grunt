@@ -1,0 +1,10 @@
+package grunt:runtime;
+
+interface host {
+  call: func(name: string, payload: list<u8>) -> result<list<u8>, list<u8>>;
+}
+
+world script {
+  import host;
+  export execute: func(payload: list<u8>) -> result<list<u8>, list<u8>>;
+}
