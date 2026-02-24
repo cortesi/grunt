@@ -20,9 +20,9 @@ use crate::vault::store::{StoreData, build_store};
 /// Execute a compiled script by id.
 pub async fn execute_component<S, Req, Res>(
     engine_runtime: &EngineRuntime,
-    component_cache: &ComponentCache,
+    component_cache: &ComponentCache<S>,
     artifact_cache: &ArtifactCache,
-    linker: &Linker<StoreData<S>>,
+    linker: Arc<Linker<StoreData<S>>>,
     registry: Arc<HostRegistry<S>>,
     script_id: [u8; 32],
     req: Req,
@@ -39,7 +39,7 @@ where
 {
     let execute_start = Instant::now();
 
-    let component = if let Some(c) = component_cache.get(&script_id) {
+    let instance_pre = if let Some(c) = component_cache.get(&script_id) {
         c
     } else {
         let cache = artifact_cache.clone();
@@ -56,7 +56,12 @@ where
             )));
         };
         component_cache
-            .get_or_insert_async(script_id, engine_runtime.engine().clone(), component_bytes)
+            .get_or_insert_async(
+                script_id,
+                engine_runtime.engine().clone(),
+                linker.clone(),
+                component_bytes,
+            )
             .await?
     };
 
@@ -73,8 +78,8 @@ where
     let payload = codex::encode(&req)
         .map_err(|err| GruntError::HostError(anyhow::anyhow!("request encode failed: {err}")))?;
 
-    let instance = linker
-        .instantiate_async(&mut store, &component)
+    let instance = instance_pre
+        .instantiate_async(&mut store)
         .await
         .map_err(|err| GruntError::HostError(anyhow::anyhow!("instantiation failed: {err}")))?;
 

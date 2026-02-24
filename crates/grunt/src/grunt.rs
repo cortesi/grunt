@@ -39,7 +39,7 @@ impl WorkspacePoolState {
     }
 }
 
-struct RuntimeState<S: 'static> {
+struct RuntimeState<S: Send + Sync + 'static> {
     config: Arc<GruntConfig<S>>,
     revision: [u8; 32],
     revision_hex: String,
@@ -47,13 +47,13 @@ struct RuntimeState<S: 'static> {
     toolchain: ToolchainInfo,
     pool: WorkspacePoolState,
     cache: Arc<ArtifactCache>,
-    component_cache: ComponentCache,
+    component_cache: ComponentCache<S>,
     host_registry: Arc<HostRegistry<S>>,
     engine: Arc<EngineRuntime>,
     linker: Arc<wasmtime::component::Linker<crate::vault::store::StoreData<S>>>,
 }
 
-impl<S> std::fmt::Debug for RuntimeState<S> {
+impl<S: Send + Sync + 'static> std::fmt::Debug for RuntimeState<S> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RuntimeState")
             .field("revision_hex", &self.revision_hex)
@@ -92,7 +92,7 @@ impl Debug for ScriptId {
 }
 
 /// Compiled script handle.
-pub struct CompiledScript<S: 'static> {
+pub struct CompiledScript<S: Send + Sync + 'static> {
     /// Script identity.
     pub id: ScriptId,
     /// Hash of component bytes.
@@ -102,7 +102,7 @@ pub struct CompiledScript<S: 'static> {
     runtime: Arc<RuntimeState<S>>,
 }
 
-impl<S: 'static> Clone for CompiledScript<S> {
+impl<S: Send + Sync + 'static> Clone for CompiledScript<S> {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
@@ -113,7 +113,7 @@ impl<S: 'static> Clone for CompiledScript<S> {
     }
 }
 
-impl<S> std::fmt::Debug for CompiledScript<S> {
+impl<S: Send + Sync + 'static> std::fmt::Debug for CompiledScript<S> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompiledScript")
             .field("id", &self.id)
@@ -123,14 +123,14 @@ impl<S> std::fmt::Debug for CompiledScript<S> {
 }
 
 /// Typed prepared script handle.
-pub struct PreparedScript<S: 'static, Req, Res> {
+pub struct PreparedScript<S: Send + Sync + 'static, Req, Res> {
     /// Script identity.
     pub id: ScriptId,
     runtime: Arc<RuntimeState<S>>,
     _phantom: std::marker::PhantomData<fn(Req) -> Res>,
 }
 
-impl<S: 'static, Req, Res> Clone for PreparedScript<S, Req, Res> {
+impl<S: Send + Sync + 'static, Req, Res> Clone for PreparedScript<S, Req, Res> {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
@@ -141,7 +141,7 @@ impl<S: 'static, Req, Res> Clone for PreparedScript<S, Req, Res> {
 }
 
 /// Main Grunt runtime.
-pub struct Grunt<S: 'static> {
+pub struct Grunt<S: Send + Sync + 'static> {
     runtime: Arc<RuntimeState<S>>,
     lock_file: Option<File>,
     gc_task: Option<tokio::task::JoinHandle<()>>,
@@ -368,7 +368,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
     }
 }
 
-impl<S> Drop for Grunt<S> {
+impl<S: Send + Sync + 'static> Drop for Grunt<S> {
     fn drop(&mut self) {
         if let Some(task) = self.gc_task.take() {
             task.abort();
@@ -378,7 +378,7 @@ impl<S> Drop for Grunt<S> {
     }
 }
 
-impl<S> CompiledScript<S> {
+impl<S: Send + Sync + 'static> CompiledScript<S> {
     /// Bind a compiled script to concrete types.
     pub fn bind<Req, Res>(&self) -> PreparedScript<S, Req, Res>
     where
@@ -426,7 +426,7 @@ where
             &self.runtime.engine,
             &self.runtime.component_cache,
             &self.runtime.cache,
-            &self.runtime.linker,
+            self.runtime.linker.clone(),
             self.runtime.host_registry.clone(),
             self.id.0,
             req,
@@ -537,7 +537,7 @@ fn spawn_gc_task<S: Send + Sync + 'static>(
     })
 }
 
-fn cleanup_stale_revisions<S>(runtime: &Arc<RuntimeState<S>>) -> Result<(), GruntError> {
+fn cleanup_stale_revisions<S: Send + Sync + 'static>(runtime: &Arc<RuntimeState<S>>) -> Result<(), GruntError> {
     let pool_root = runtime.config.root_dir.join("workspace").join("pool");
 
     if pool_root.exists() {
