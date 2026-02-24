@@ -24,6 +24,11 @@ impl std::fmt::Debug for ComponentCache {
 }
 
 impl ComponentCache {
+    /// Retrieve a compiled component from cache if it exists.
+    pub fn get(&self, key: &[u8; 32]) -> Option<Arc<Component>> {
+        self.inner.lock().expect("cache lock").get(key).cloned()
+    }
+
     /// Load a component from cache or create it from bytes.
     pub fn get_or_insert(
         &self,

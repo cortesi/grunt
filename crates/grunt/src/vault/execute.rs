@@ -22,6 +22,7 @@ pub async fn execute_component<S, Req, Res>(
     engine_runtime: &EngineRuntime,
     component_cache: &ComponentCache,
     artifact_cache: &ArtifactCache,
+    linker: &Linker<StoreData<S>>,
     registry: Arc<HostRegistry<S>>,
     script_id: [u8; 32],
     req: Req,
@@ -37,17 +38,18 @@ where
     Res: serde::de::DeserializeOwned,
 {
     let execute_start = Instant::now();
-    let Some((component_bytes, _warnings)) = artifact_cache.lookup(script_id)? else {
-        return Err(GruntError::HostError(anyhow::anyhow!(
-            "artifact not found for script {}",
-            hex::encode(script_id)
-        )));
+
+    let component = if let Some(c) = component_cache.get(&script_id) {
+        c
+    } else {
+        let Some((component_bytes, _warnings)) = artifact_cache.lookup(script_id)? else {
+            return Err(GruntError::HostError(anyhow::anyhow!(
+                "artifact not found for script {}",
+                hex::encode(script_id)
+            )));
+        };
+        component_cache.get_or_insert(script_id, engine_runtime.engine(), &component_bytes)?
     };
-
-    let component =
-        component_cache.get_or_insert(script_id, engine_runtime.engine(), &component_bytes)?;
-
-    let linker = build_linker(engine_runtime)?;
 
     let mut store = build_store(
         engine_runtime.engine(),
@@ -133,7 +135,9 @@ where
     }
 }
 
-fn build_linker<S>(engine_runtime: &EngineRuntime) -> Result<Linker<StoreData<S>>, GruntError>
+pub(crate) fn build_linker<S>(
+    engine_runtime: &EngineRuntime,
+) -> Result<Linker<StoreData<S>>, GruntError>
 where
     S: Send + Sync + 'static,
 {

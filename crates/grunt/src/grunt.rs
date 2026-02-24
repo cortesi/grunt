@@ -39,7 +39,7 @@ impl WorkspacePoolState {
     }
 }
 
-struct RuntimeState<S> {
+struct RuntimeState<S: 'static> {
     config: Arc<GruntConfig<S>>,
     revision: [u8; 32],
     revision_hex: String,
@@ -50,6 +50,7 @@ struct RuntimeState<S> {
     component_cache: ComponentCache,
     host_registry: Arc<HostRegistry<S>>,
     engine: Arc<EngineRuntime>,
+    linker: Arc<wasmtime::component::Linker<crate::vault::store::StoreData<S>>>,
 }
 
 impl<S> std::fmt::Debug for RuntimeState<S> {
@@ -91,7 +92,7 @@ impl Debug for ScriptId {
 }
 
 /// Compiled script handle.
-pub struct CompiledScript<S> {
+pub struct CompiledScript<S: 'static> {
     /// Script identity.
     pub id: ScriptId,
     /// Hash of component bytes.
@@ -101,7 +102,7 @@ pub struct CompiledScript<S> {
     runtime: Arc<RuntimeState<S>>,
 }
 
-impl<S> Clone for CompiledScript<S> {
+impl<S: 'static> Clone for CompiledScript<S> {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
@@ -122,14 +123,14 @@ impl<S> std::fmt::Debug for CompiledScript<S> {
 }
 
 /// Typed prepared script handle.
-pub struct PreparedScript<S, Req, Res> {
+pub struct PreparedScript<S: 'static, Req, Res> {
     /// Script identity.
     pub id: ScriptId,
     runtime: Arc<RuntimeState<S>>,
     _phantom: std::marker::PhantomData<fn(Req) -> Res>,
 }
 
-impl<S, Req, Res> Clone for PreparedScript<S, Req, Res> {
+impl<S: 'static, Req, Res> Clone for PreparedScript<S, Req, Res> {
     fn clone(&self) -> Self {
         Self {
             id: self.id,
@@ -140,7 +141,7 @@ impl<S, Req, Res> Clone for PreparedScript<S, Req, Res> {
 }
 
 /// Main Grunt runtime.
-pub struct Grunt<S> {
+pub struct Grunt<S: 'static> {
     runtime: Arc<RuntimeState<S>>,
     lock_file: Option<File>,
     gc_task: Option<tokio::task::JoinHandle<()>>,
@@ -231,6 +232,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         })?;
 
         let engine = Arc::new(EngineRuntime::new(&config.root_dir, config.epoch_interval)?);
+        let linker = Arc::new(crate::vault::execute::build_linker(&engine)?);
 
         let config = Arc::new(config);
         let runtime = Arc::new(RuntimeState {
@@ -244,6 +246,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             component_cache: ComponentCache::default(),
             host_registry: Arc::new(host_registry),
             engine,
+            linker,
         });
 
         let gc_task = Some(spawn_gc_task(runtime.clone()));
@@ -407,6 +410,7 @@ where
             &self.runtime.engine,
             &self.runtime.component_cache,
             &self.runtime.cache,
+            &self.runtime.linker,
             self.runtime.host_registry.clone(),
             self.id.0,
             req,
