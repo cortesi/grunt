@@ -1,0 +1,265 @@
+//! Configuration types for Grunt.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::host::HostApi;
+
+/// Top-level configuration for a `Grunt` instance.
+pub struct GruntConfig<S> {
+    /// Directory containing persistent Grunt state.
+    pub root_dir: PathBuf,
+    /// Maximum number of concurrent build jobs.
+    pub max_concurrent_builds: usize,
+    /// Workspace layout strategy.
+    pub workspace_mode: WorkspaceMode,
+    /// Template configuration.
+    pub template: TemplateSpec,
+    /// WASI capabilities for execution.
+    pub wasi_policy: WasiPolicy,
+    /// Host function provider.
+    pub host: Box<dyn HostApi<S>>,
+    /// Default timeout per execution.
+    pub execution_timeout: Duration,
+    /// Maximum guest memory per execution.
+    pub max_memory_bytes: usize,
+    /// Maximum artifact cache size.
+    pub cache_max_bytes: u64,
+    /// Optional artifact TTL.
+    pub cache_ttl: Option<Duration>,
+    /// Epoch increment interval.
+    pub epoch_interval: Duration,
+    /// Skip startup warmup compile.
+    pub skip_warmup: bool,
+}
+
+impl<S: Send + Sync + 'static> GruntConfig<S> {
+    /// Create a configuration with required fields and spec defaults.
+    pub fn new(root_dir: PathBuf, template: TemplateSpec, host: Box<dyn HostApi<S>>) -> Self {
+        Self {
+            root_dir,
+            template,
+            host,
+            ..Self::default()
+        }
+    }
+}
+
+impl<S: Send + Sync + 'static> Default for GruntConfig<S> {
+    fn default() -> Self {
+        Self {
+            root_dir: PathBuf::from("./grunt_data"),
+            max_concurrent_builds: 4,
+            workspace_mode: WorkspaceMode::FixedPool,
+            template: TemplateSpec::default(),
+            wasi_policy: WasiPolicy::deny_all(),
+            host: Box::new(()),
+            execution_timeout: Duration::from_secs(30),
+            max_memory_bytes: 256 * 1024 * 1024,
+            cache_max_bytes: 512 * 1024 * 1024,
+            cache_ttl: None,
+            epoch_interval: Duration::from_millis(10),
+            skip_warmup: false,
+        }
+    }
+}
+
+/// Workspace source isolation mode.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum WorkspaceMode {
+    /// Single source tree with a lock.
+    SharedSource,
+    /// Fixed pool of isolated copies.
+    FixedPool,
+}
+
+/// Curated template specification.
+#[derive(Debug, Clone)]
+pub struct TemplateSpec {
+    /// Dependency list available to script builds.
+    pub dependencies: Vec<Dependency>,
+    /// Additional helper source files.
+    pub helpers_src: HashMap<PathBuf, String>,
+    /// Build-time policy flags.
+    pub compile_policy: CompilePolicy,
+}
+
+impl Default for TemplateSpec {
+    fn default() -> Self {
+        Self {
+            dependencies: Vec::new(),
+            helpers_src: HashMap::new(),
+            compile_policy: CompilePolicy::default(),
+        }
+    }
+}
+
+/// Single template dependency.
+#[derive(Debug, Clone)]
+pub struct Dependency {
+    /// Crate name.
+    pub name: String,
+    /// Version requirement.
+    pub version: String,
+    /// Source type.
+    pub source: DependencySource,
+    /// Enabled features.
+    pub features: Vec<String>,
+}
+
+/// Dependency source.
+#[derive(Debug, Clone)]
+pub enum DependencySource {
+    /// Use crates.io.
+    CratesIo,
+    /// Use git with optional pinned revision.
+    Git {
+        /// Repository URL.
+        url: String,
+        /// Optional revision.
+        rev: Option<String>,
+    },
+    /// Use a local path dependency.
+    Path {
+        /// Filesystem path.
+        path: PathBuf,
+    },
+}
+
+impl DependencySource {
+    /// Return a stable source tag string.
+    pub fn source_tag(&self) -> &'static str {
+        match self {
+            Self::CratesIo => "crates-io",
+            Self::Git { .. } => "git",
+            Self::Path { .. } => "path",
+        }
+    }
+
+    /// Return source detail for cargo manifest generation.
+    pub fn cargo_fragment(&self) -> Option<String> {
+        match self {
+            Self::CratesIo => None,
+            Self::Git { url, rev } => {
+                let mut out = format!("git = \"{url}\"");
+                if let Some(rev) = rev {
+                    out.push_str(&format!(", rev = \"{rev}\""));
+                }
+                Some(out)
+            }
+            Self::Path { path } => Some(format!("path = \"{}\"", path.display())),
+        }
+    }
+}
+
+/// Compile-time hardening policy.
+#[derive(Debug, Clone)]
+pub struct CompilePolicy {
+    /// Forbid `unsafe` in script source.
+    pub forbid_unsafe: bool,
+    /// Compile with panic abort.
+    pub panic_abort: bool,
+    /// Disable wasm threads.
+    pub threads_disabled: bool,
+    /// Additional forbidden macro names.
+    pub banned_macros: Vec<String>,
+    /// Maximum artifact size in bytes.
+    pub max_artifact_bytes: u64,
+}
+
+impl Default for CompilePolicy {
+    fn default() -> Self {
+        Self {
+            forbid_unsafe: true,
+            panic_abort: true,
+            threads_disabled: true,
+            banned_macros: Vec::new(),
+            max_artifact_bytes: 50 * 1024 * 1024,
+        }
+    }
+}
+
+/// Per-call execution limit overrides.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExecuteLimits {
+    /// Optional timeout override.
+    pub execution_timeout: Option<Duration>,
+    /// Optional memory override.
+    pub max_memory_bytes: Option<usize>,
+}
+
+/// Capability-style WASI policy.
+#[derive(Debug, Clone, Default)]
+pub struct WasiPolicy {
+    readonly_preopens: Vec<PathBuf>,
+    env: BTreeMap<String, String>,
+    clocks: bool,
+    random: bool,
+}
+
+impl WasiPolicy {
+    /// Create a deny-all policy.
+    pub fn deny_all() -> Self {
+        Self::default()
+    }
+
+    /// Add a read-only preopened directory.
+    pub fn with_readonly_preopen(mut self, path: impl Into<PathBuf>) -> Self {
+        self.readonly_preopens.push(path.into());
+        self
+    }
+
+    /// Add an environment variable.
+    pub fn with_env(mut self, key: &str, value: &str) -> Self {
+        self.env.insert(key.to_owned(), value.to_owned());
+        self
+    }
+
+    /// Enable clocks.
+    pub fn with_clocks(mut self) -> Self {
+        self.clocks = true;
+        self
+    }
+
+    /// Enable random source.
+    pub fn with_random(mut self) -> Self {
+        self.random = true;
+        self
+    }
+
+    /// Internal accessor for preopens.
+    pub(crate) fn readonly_preopens(&self) -> &[PathBuf] {
+        &self.readonly_preopens
+    }
+
+    /// Internal accessor for env vars.
+    pub(crate) fn env(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
+    /// Internal clock flag.
+    pub(crate) fn clocks_enabled(&self) -> bool {
+        self.clocks
+    }
+
+    /// Internal random flag.
+    pub(crate) fn random_enabled(&self) -> bool {
+        self.random
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_strict() {
+        let cfg = GruntConfig::<()>::new(
+            PathBuf::from("."),
+            TemplateSpec::default(),
+            Box::new(()),
+        );
+        assert!(cfg.template.compile_policy.forbid_unsafe);
+    }
+}

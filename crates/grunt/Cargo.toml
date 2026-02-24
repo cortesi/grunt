@@ -1,0 +1,32 @@
+[package]
+name = "grunt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cargo_metadata.workspace = true
+fs2.workspace = true
+hex.workspace = true
+postcard.workspace = true
+proc-macro2.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+grunt-guest = { path = "../grunt-guest" }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+tempfile.workspace = true
