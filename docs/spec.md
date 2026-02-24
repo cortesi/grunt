@@ -20,7 +20,7 @@ and execute the result inside a resource-limited sandbox.
 ## Non-Goals
 
 - Multi-language guest support (initially Rust-only).
-- Arbitrary guest dependencies added per-script (unless explicitly supported by integrator policy).
+- Per-script dependency customization outside the curated workspace set.
 - Bulletproof adversarial sandboxing against a malicious party (Grunt targets _hallucinated/buggy_
   code more than determined attackers; see Security Model).
 
@@ -33,6 +33,7 @@ and execute the result inside a resource-limited sandbox.
 - **Link**: host↔guest ABI and SDK surface.
 - **Artifact cache**: persisted mapping from compilation inputs → (wasm bytes, compiled module
   bytes, metadata).
+- **Workspace copy pool**: reusable per-job workspace copies keyed by template revision.
 
 ## Architecture
 
@@ -42,7 +43,8 @@ and execute the result inside a resource-limited sandbox.
 
 Grunt maintains a hidden Cargo workspace under `root_dir/`.
 
-- The workspace contains a **template crate** with pinned dependencies.
+- The workspace contains a **template crate** with pinned, curated dependencies.
+- Scripts can replace source files but cannot add or change dependencies.
 - Per compilation, Grunt overwrites a single source file (default: `src/lib.rs`) and invokes Cargo.
 - Rationale: Cargo reuses incremental artifacts and prebuilt dependencies, reducing rebuild latency.
 
@@ -68,28 +70,62 @@ Grunt also records:
 
 Grunt supports `max_concurrent_builds` via an internal queue + semaphore.
 
-To avoid clobbering artifacts, concurrent builds use:
+Compilation jobs run in isolated workspaces acquired from a pool:
 
-- **shared source workspace** (template) but
-- **distinct `target-dir`** subdirectories per build job: `root_dir/workspace/target/<job-id>/…`
+- each active job gets a unique source directory
+- each active job gets a unique `target-dir`
+- total active build jobs are capped by `max_concurrent_builds`
 
-(Implementation note: the source tree is still a shared resource; see “Workspace isolation” below.)
+This makes `max_concurrent_builds` real parallelism rather than queued source rewrites.
 
 #### Workspace Isolation
 
-Two viable modes:
+Supported modes:
 
-- **Single workspace, overwrite `src/lib.rs`** (fastest, simplest) **but requires a global source
-  lock** (only one “write+build” at a time).
-- **Per-job source copy** (slower, more I/O) but allows fully parallel Cargo builds.
+- **PerJobCopyPool** (default): isolated per-job source trees reused from a bounded pool.
+- **SharedSource** (fallback): single source tree with a global source lock.
 
 **Default:**
 
-- Source writes are serialized by a `Mutex`.
-- Build steps can still overlap if they only read the shared source tree (but Cargo generally
-  re-reads sources), so in practice **parallelism requires per-job source copies**.
+- `WorkspaceMode::PerJobCopyPool` is the default.
+- `SharedSource` is for fallback/debug workflows where parallel builds are not required.
 
-**Recommendation:** implement both; default to safe behavior, allow the integrator to choose.
+##### PerJobCopyPool Design
+
+Pool layout:
+
+- immutable template workspace: `root_dir/workspace/template/`
+- pooled copies: `root_dir/workspace/pool/<template-revision>/<slot-id>/`
+
+`template-revision` is a hash of all copy-validity inputs (template manifests, lockfile, toolchain,
+compile-policy inputs that affect source wrapping, and Grunt versioned template logic).
+
+Acquire algorithm:
+
+1. Compute current `template-revision`.
+2. Reuse an idle slot for that revision if one exists.
+3. If no idle slot exists and active jobs are below `max_concurrent_builds`, copy the template once
+   to create a new slot.
+4. If concurrency is saturated, wait for a slot to be released.
+
+Release algorithm:
+
+- scrub job-local mutable files (script source and temporary outputs)
+- keep incremental artifacts local to the slot for warm rebuilds
+- mark slot idle and update `last_used_at`
+
+Retention policy:
+
+- keep at most `retain_copies = N` idle slots per `template-revision`
+- evict least-recently-used idle slots above `N`
+- active slots are never evicted
+
+Invalidation and cache busting:
+
+- slots are valid only for their exact `template-revision`
+- any revision change (dependency updates, toolchain changes, policy changes, template updates)
+  busts the pool for new work automatically by selecting a new revision namespace
+- stale revision directories are reclaimed asynchronously via LRU/TTL cleanup
 
 ### Vault (Execution Engine)
 
@@ -140,6 +176,7 @@ Cache index is stored in an embedded KV store (e.g. redb) under `root_dir/cache/
 A cache entry is valid only if all inputs match. Cache key should include:
 
 - script source hash (e.g. SHA-256 of the source string)
+- workspace template revision hash (template files + compile policy + template logic revision)
 - workspace dependency graph hash (e.g. hash of `Cargo.lock` + `Cargo.toml`)
 - Rust toolchain version (rustc + cargo)
 - target triple (e.g. `wasm32-wasip2`)
@@ -200,9 +237,12 @@ Two pragmatic options (choose one; support both later):
 
 ### Architecture Defaults (MVP)
 
-- Source writes are serialized behind a global lock in shared-workspace mode.
-- `PerJobCopy` remains the path to true parallel compilation.
+- Workspace isolation defaults to `WorkspaceMode::PerJobCopyPool`.
+- Workspace copies are created only on pool miss and reused otherwise.
+- Idle pool retention is bounded by `retain_copies = N` per template revision.
+- Pool invalidation is automatic via `template-revision` hash changes.
 - Compilation is two-phase: run `cargo check` first, then `cargo build` only if check passes.
+- Scripts are restricted to the curated dependency set from the workspace template.
 - Execution uses Wasmtime with strict limits and deny-by-default WASI.
 - The ABI defaults to bytes-in/bytes-out (`execute(Vec<u8>) -> Vec<u8>`).
 - Base Component deduplication is optional and not required for MVP.
@@ -241,7 +281,7 @@ This is the highest-complexity part of the design:
 let grunt = Grunt::new(GruntConfig {
     root_dir: PathBuf::from("./grunt_data"),
     max_concurrent_builds: 4,
-    workspace_mode: WorkspaceMode::SharedSource { source_lock: true },
+    workspace_mode: WorkspaceMode::PerJobCopyPool { retain_copies: 4 },
     wasi_policy: WasiPolicy::deny_all(),
     host: MyHostApi::new(),
 }).await?;
@@ -277,7 +317,7 @@ pub struct GruntConfig {
 
 pub enum WorkspaceMode {
     SharedSource { source_lock: bool },
-    PerJobCopy,
+    PerJobCopyPool { retain_copies: usize },
 }
 
 pub trait HostApi: Send + Sync {
@@ -307,34 +347,42 @@ impl Script {
 ### Inputs
 
 - `source: String`
-- workspace template (pinned dependencies)
+- workspace template (pinned, curated dependencies; no per-script additions)
 - toolchain + target
 - build profile (debug/release)
-- policy knobs (deny unsafe, allowed crates/features, etc.)
+- policy knobs (e.g. deny unsafe, feature restrictions)
 
 ### Stages
 
-1. **Normalize source**
-   - Wrap/patch the input into a known crate template.
-   - Enforce policy (e.g. insert `#![forbid(unsafe_code)]` if enabled).
+1. **Acquire isolated workspace**
+   - Resolve current `template-revision`.
+   - Reuse an idle pool slot or copy template on miss.
 
-2. **Compute cache key**
+2. **Normalize source**
+   - Wrap/patch the input into a known crate template.
+   - Enforce policy (e.g. insert `#![forbid(unsafe_code)]`, reject out-of-policy dependencies).
+
+3. **Compute cache key**
    - Hash all key inputs (see Cache Key).
 
-3. **Cache lookup**
+4. **Cache lookup**
    - If hit: return `Script` referencing cached artifacts.
 
-4. **Typecheck phase (required)**
+5. **Typecheck phase (required)**
    - Run `cargo check --message-format=json`.
    - If errors: return `CompileError` immediately and skip build.
 
-5. **Build artifact**
+6. **Build artifact**
    - Run `cargo build --message-format=json`.
    - Extract wasm output path.
 
-6. **Persist artifacts + index**
+7. **Persist artifacts + index**
    - Store wasm bytes, metadata.
    - Optionally precompile/serialize module for wasmtime and store it.
+
+8. **Release workspace slot**
+   - Return slot to pool after scrubbing mutable files.
+   - Apply idle-retention policy (`retain_copies = N`) and evict excess idle slots.
 
 ## Execution Pipeline
 
@@ -398,12 +446,11 @@ Still, enforce:
 - hard memory caps
 - hard timeouts
 - bounded host function surface
-- “no dynamic deps” by default
+- no dynamic dependencies; scripts are limited to curated workspace crates
 
 Optional hardening knobs:
 
 - `#![forbid(unsafe_code)]`
-- deny `extern crate` beyond allowed list
 - compile with `panic = abort`
 - disable threads
 
@@ -438,8 +485,8 @@ Grunt should emit structured events and metrics:
 
 ### Main Risks and Ambiguities
 
-- **True parallel compilation** conflicts with “overwrite `src/lib.rs`” unless you serialize source
-  updates or copy per job.
+- **Workspace pool invalidation correctness** depends on a complete `template-revision` hash.
+  Missing an input risks stale-slot reuse after updates.
 - **Base Component dedup** is a very cool idea, but likely the most time-expensive and
   toolchain-sensitive part. Treat it as optional until you have clear evidence it’s worth it.
 - **“Exact same memory layout”** is not what bincode gives you; bincode gives you _structural
@@ -450,42 +497,16 @@ Grunt should emit structured events and metrics:
 
 ## Near-Term Steps (High ROI)
 
-1. **Workspace policy:** pin a curated dependency set; disallow arbitrary new crates in scripts
-   (compile time and WASI compatibility both improve).
-2. **Source isolation toggle:** implement `PerJobCopy` early to make `max_concurrent_builds` real.
-3. **Schema/version discipline:** add an explicit `sdk_schema_version` into every payload and into
+1. **Schema/version discipline:** add an explicit `sdk_schema_version` into every payload and into
    the cache key.
-4. **Use wasmtime’s cache first:** integrate the built-in cache config as the MVP; keep the redb
+2. **Use wasmtime’s cache first:** integrate the built-in cache config as the MVP; keep the redb
    index as an optional upgrade if you need stricter invariants.
-5. **Default-deny WASI:** ship with “no preopens, no env” as the default and make capabilities
+3. **Default-deny WASI:** ship with “no preopens, no env” as the default and make capabilities
    explicit.
-6. **Ergonomic error JSON:** normalize compiler messages into a stable schema with code frames; LLMs
+4. **Ergonomic error JSON:** normalize compiler messages into a stable schema with code frames; LLMs
    love consistent structure.
-7. **One blessed export:** start with a single `execute` entrypoint and only later add multi-export
+5. **One blessed export:** start with a single `execute` entrypoint and only later add multi-export
    support.
-
-## Roadmap
-
-### MVP (Ship First)
-
-- Persistent workspace.
-- `prepare()` with cache key + required two-phase `cargo check` → `cargo build` flow.
-- JSON diagnostics → `CompileReport`.
-- Wasmtime execution with memory cap + epoch timeout.
-- `grunt-sdk` with bytes-in/bytes-out ABI.
-- Basic artifact cache (Wasm bytes + metadata).
-
-### v1.1
-
-- Per-job source copies for true parallelism.
-- Built-in Wasmtime cache integration + metrics.
-- Capability-based WASI policy object.
-
-### v2 (Optional)
-
-- Base Component / dedup experiments (only after measuring real cost/benefit).
-- Shared-memory ABI option.
-- Multi-export support + richer host↔guest interface tooling.
 
 ## Open Questions Checklist
 
@@ -497,17 +518,11 @@ Use this as the working queue for the next iteration passes.
       partially/maliciously adversarial code? What guarantees are in-scope?
 - [ ] **Determinism goal:** do we care about deterministic results (same input → same output) across
       runs/machines, or only bounded execution?
-- [ ] **Guest dependency policy:** can scripts import arbitrary crates, or must they stay within a
-      curated allowlist? How is that enforced?
 - [ ] **Per-script vs global policy:** which knobs are global (configured at `Grunt::new`) vs set
       per `prepare()` / per `call()`?
 
 ### Forge (Compilation)
 
-- [ ] **Workspace isolation choice:** shared source + lock vs per-job source copies vs per-job full
-      workspaces. What’s the default and why?
-- [ ] **True parallel builds:** if `max_concurrent_builds > 1`, how do we prevent clobbering sources
-      and `Cargo.lock` while keeping performance good?
 - [ ] **Toolchain pinning strategy:** rustup toolchain file? bundled toolchain? rely on system
       toolchain? How do we record versions in cache keys?
 - [ ] **Target/linker setup:** exact commands and config for `wasm32-wasip2` + component generation.
