@@ -134,9 +134,6 @@ where
             })?;
     }
 
-    let _ = wasi_policy.clocks_enabled();
-    let _ = wasi_policy.random_enabled();
-
     let wasi = builder.build();
 
     let mut store = Store::new(

@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use tokio::process::Command;
+use wasmtime::Engine;
 use wasmtime::component::Component;
-use wasmtime::{Config, Engine};
 
 use crate::config::CompilePolicy;
 use crate::error::{Diagnostic, GruntError, ToolchainInfo};
@@ -24,6 +24,7 @@ pub async fn compile_workspace(
     slot_dir: &Path,
     policy: &CompilePolicy,
     toolchain: &ToolchainInfo,
+    engine: &Engine,
 ) -> Result<CompileOutput, GruntError> {
     let mut command = Command::new("cargo");
     command
@@ -64,7 +65,7 @@ pub async fn compile_workspace(
         )));
     }
 
-    if !looks_like_expected_component(&bytes) {
+    if Component::new(engine, &bytes).is_err() {
         return Err(GruntError::HostError(anyhow::anyhow!(
             "compiled artifact did not match expected world shape"
         )));
@@ -74,14 +75,4 @@ pub async fn compile_workspace(
         component: bytes,
         warnings: parsed.warnings,
     })
-}
-
-fn looks_like_expected_component(bytes: &[u8]) -> bool {
-    let mut config = Config::new();
-    config.wasm_component_model(true);
-    let Ok(engine) = Engine::new(&config) else {
-        return false;
-    };
-
-    Component::new(&engine, bytes).is_ok()
 }

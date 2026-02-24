@@ -89,12 +89,14 @@ fn convert_diagnostic(message: cargo_metadata::diagnostic::Diagnostic) -> Diagno
             let code_frame = if span.text.is_empty() {
                 None
             } else {
+                let start_line = to_u32(span.line_start);
                 Some(CodeFrame {
-                    start_line: to_u32(span.line_start),
+                    start_line,
                     lines: span
                         .text
                         .into_iter()
-                        .map(|line| format!("{} | {}", line.highlight_start, line.text))
+                        .enumerate()
+                        .map(|(i, line)| format!("{} | {}", start_line + i as u32, line.text))
                         .collect(),
                 })
             };

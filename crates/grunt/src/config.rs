@@ -194,8 +194,6 @@ pub struct ExecuteLimits {
 pub struct WasiPolicy {
     readonly_preopens: Vec<PathBuf>,
     env: BTreeMap<String, String>,
-    clocks: bool,
-    random: bool,
 }
 
 impl WasiPolicy {
@@ -216,18 +214,6 @@ impl WasiPolicy {
         self
     }
 
-    /// Enable clocks.
-    pub fn with_clocks(mut self) -> Self {
-        self.clocks = true;
-        self
-    }
-
-    /// Enable random source.
-    pub fn with_random(mut self) -> Self {
-        self.random = true;
-        self
-    }
-
     /// Internal accessor for preopens.
     pub(crate) fn readonly_preopens(&self) -> &[PathBuf] {
         &self.readonly_preopens
@@ -236,16 +222,6 @@ impl WasiPolicy {
     /// Internal accessor for env vars.
     pub(crate) fn env(&self) -> &BTreeMap<String, String> {
         &self.env
-    }
-
-    /// Internal clock flag.
-    pub(crate) fn clocks_enabled(&self) -> bool {
-        self.clocks
-    }
-
-    /// Internal random flag.
-    pub(crate) fn random_enabled(&self) -> bool {
-        self.random
     }
 }
 

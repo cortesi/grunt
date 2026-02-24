@@ -45,13 +45,19 @@ fn validate_lines(source: &str, policy: &CompilePolicy) -> Result<(), GruntError
             continue;
         }
 
-        if previous_path_attr && trimmed.starts_with("mod ") {
-            return Err(GruntError::synthetic_compile_error(
-                "`#[path]` on modules is not allowed",
-                line_no,
-            ));
+        if previous_path_attr {
+            if trimmed.starts_with("mod ") {
+                return Err(GruntError::synthetic_compile_error(
+                    "`#[path]` on modules is not allowed",
+                    line_no,
+                ));
+            }
+            // Blank lines and line comments do not cancel a pending #[path].
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
+            previous_path_attr = false;
         }
-        previous_path_attr = false;
 
         if trimmed.starts_with("mod ") && trimmed.ends_with(';') && !trimmed.contains('{') {
             return Err(GruntError::synthetic_compile_error(
@@ -80,10 +86,12 @@ fn scan_tokens(
     while let Some(token) = iter.next() {
         match token {
             TokenTree::Ident(ident) => {
+                let line = ident.span().start().line as u32;
+
                 if policy.forbid_unsafe && ident == "unsafe" {
                     return Err(GruntError::synthetic_compile_error(
                         "`unsafe` is forbidden by compile policy",
-                        1,
+                        line,
                     ));
                 }
 
@@ -93,7 +101,7 @@ fn scan_tokens(
                 {
                     return Err(GruntError::synthetic_compile_error(
                         format!("macro `{ident}!` is forbidden"),
-                        1,
+                        line,
                     ));
                 }
             }
@@ -156,5 +164,19 @@ mod tests {
         let policy = CompilePolicy::default();
         let source = "fn x() {}";
         assert!(validate_source(source, &policy).is_ok());
+    }
+
+    #[test]
+    fn rejects_path_attr_with_blank_line() {
+        let policy = CompilePolicy::default();
+        let source = "#[path = \"other.rs\"]\n\nmod other;";
+        assert!(validate_source(source, &policy).is_err());
+    }
+
+    #[test]
+    fn rejects_path_attr_with_comment() {
+        let policy = CompilePolicy::default();
+        let source = "#[path = \"other.rs\"]\n// a comment\nmod other;";
+        assert!(validate_source(source, &policy).is_err());
     }
 }

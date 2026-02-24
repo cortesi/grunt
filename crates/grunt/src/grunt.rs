@@ -302,6 +302,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             slot.path(),
             &self.runtime.config.template.compile_policy,
             &self.runtime.toolchain,
+            self.runtime.engine.engine(),
         )
         .await
         {

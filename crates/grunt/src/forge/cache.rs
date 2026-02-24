@@ -10,7 +10,6 @@ use tracing::info;
 
 use crate::error::{Diagnostic, GruntError};
 
-const ARTIFACTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("artifacts");
 const WARNINGS_JSON: TableDefinition<&[u8], &str> = TableDefinition::new("warnings_json");
 const REVISION_BY_KEY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("revision_by_key");
 const ACCESS_LOG: TableDefinition<&[u8], u64> = TableDefinition::new("access_log");
@@ -69,35 +68,32 @@ impl ArtifactCache {
             .db
             .begin_read()
             .map_err(|err| GruntError::HostError(anyhow::anyhow!("redb read txn failed: {err}")))?;
-        let artifacts = read_txn.open_table(ARTIFACTS).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("open artifacts table failed: {err}"))
-        })?;
-        let warnings_table = read_txn.open_table(WARNINGS_JSON).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("open warnings table failed: {err}"))
-        })?;
-        let access_table = read_txn.open_table(ACCESS_LOG).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("open access table failed: {err}"))
+        let revisions = read_txn.open_table(REVISION_BY_KEY).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!("open revisions table failed: {err}"))
         })?;
 
-        let Some(artifact_guard) = artifacts
+        if revisions
             .get(key.as_slice())
             .map_err(|err| GruntError::HostError(anyhow::anyhow!("lookup failed: {err}")))?
-        else {
+            .is_none()
+        {
             info!(counter_increment = 1_u64, key = %hex::encode(key), "grunt.build.cache_misses_total");
             return Ok(None);
-        };
+        }
 
         let now = now_unix_secs();
         if let Some(ttl) = self.ttl {
             let ttl_secs = ttl.as_secs();
+            let access_table = read_txn.open_table(ACCESS_LOG).map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("open access table failed: {err}"))
+            })?;
             if let Some(access_guard) = access_table.get(key.as_slice()).map_err(|err| {
                 GruntError::HostError(anyhow::anyhow!("access lookup failed: {err}"))
             })? {
                 let last_access = access_guard.value();
                 if now.saturating_sub(last_access) > ttl_secs {
-                    drop(artifacts);
-                    drop(warnings_table);
                     drop(access_table);
+                    drop(revisions);
                     drop(read_txn);
                     self.remove_key(key)?;
                     info!(counter_increment = 1_u64, key = %hex::encode(key), "grunt.build.cache_misses_total");
@@ -106,8 +102,13 @@ impl ArtifactCache {
             }
         }
 
-        let warnings = if let Some(warnings_guard) =
-            warnings_table.get(key.as_slice()).map_err(|err| {
+        let warnings = if let Some(warnings_guard) = read_txn
+            .open_table(WARNINGS_JSON)
+            .map_err(|err| {
+                GruntError::HostError(anyhow::anyhow!("open warnings table failed: {err}"))
+            })?
+            .get(key.as_slice())
+            .map_err(|err| {
                 GruntError::HostError(anyhow::anyhow!("warnings lookup failed: {err}"))
             })? {
             serde_json::from_str::<Vec<Diagnostic>>(warnings_guard.value()).map_err(|err| {
@@ -117,12 +118,16 @@ impl ArtifactCache {
             Vec::new()
         };
 
-        let artifact_bytes = artifact_guard.value().to_vec();
-        drop(artifact_guard);
-        drop(artifacts);
-        drop(warnings_table);
-        drop(access_table);
+        drop(revisions);
         drop(read_txn);
+
+        let artifact_path = self.artifact_path(key);
+        let artifact_bytes = fs::read(&artifact_path).map_err(|err| {
+            GruntError::HostError(anyhow::anyhow!(
+                "artifact file missing at {}: {err}",
+                artifact_path.display()
+            ))
+        })?;
 
         self.touch_access(key, now)?;
         info!(counter_increment = 1_u64, key = %hex::encode(key), "grunt.build.cache_hits_total");
@@ -166,9 +171,6 @@ impl ArtifactCache {
             GruntError::HostError(anyhow::anyhow!("redb write txn failed: {err}"))
         })?;
         {
-            let mut artifacts = write_txn.open_table(ARTIFACTS).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("open artifacts table failed: {err}"))
-            })?;
             let mut warnings_table = write_txn.open_table(WARNINGS_JSON).map_err(|err| {
                 GruntError::HostError(anyhow::anyhow!("open warnings table failed: {err}"))
             })?;
@@ -182,9 +184,6 @@ impl ArtifactCache {
                 GruntError::HostError(anyhow::anyhow!("open sizes table failed: {err}"))
             })?;
 
-            artifacts.insert(key.as_slice(), artifact).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("artifact insert failed: {err}"))
-            })?;
             warnings_table
                 .insert(key.as_slice(), warnings_json.as_str())
                 .map_err(|err| {
@@ -217,9 +216,6 @@ impl ArtifactCache {
             GruntError::HostError(anyhow::anyhow!("redb write txn failed: {err}"))
         })?;
         {
-            let mut artifacts = write_txn.open_table(ARTIFACTS).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("open artifacts table failed: {err}"))
-            })?;
             let mut warnings_table = write_txn.open_table(WARNINGS_JSON).map_err(|err| {
                 GruntError::HostError(anyhow::anyhow!("open warnings table failed: {err}"))
             })?;
@@ -233,7 +229,6 @@ impl ArtifactCache {
                 GruntError::HostError(anyhow::anyhow!("open sizes table failed: {err}"))
             })?;
 
-            let _ = artifacts.remove(key.as_slice());
             let _ = warnings_table.remove(key.as_slice());
             let _ = revisions.remove(key.as_slice());
             let _ = access.remove(key.as_slice());
@@ -308,9 +303,6 @@ impl ArtifactCache {
             GruntError::HostError(anyhow::anyhow!("redb write txn failed: {err}"))
         })?;
         {
-            let _ = write_txn.open_table(ARTIFACTS).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("open artifacts table failed: {err}"))
-            })?;
             let _ = write_txn.open_table(WARNINGS_JSON).map_err(|err| {
                 GruntError::HostError(anyhow::anyhow!("open warnings table failed: {err}"))
             })?;

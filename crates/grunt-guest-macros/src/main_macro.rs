@@ -1,7 +1,7 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::Ident;
-use syn::{Error, FnArg, ItemFn, ReturnType, Type, parse2};
+use syn::{Error, FnArg, GenericArgument, ItemFn, ReturnType, Type, parse2};
 
 pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut function: ItemFn = parse2(input)?;
@@ -79,7 +79,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 }
 
 enum OutputKind {
-    TypedResult { _ok: Box<Type>, _err: Box<Type> },
+    TypedResult,
     FireAndForget,
 }
 
@@ -121,7 +121,7 @@ fn call_user_tokens(user_name: &Ident, req_bind: Option<&Ident>) -> TokenStream 
 
 fn convert_output_tokens(output_kind: &OutputKind, call_user: &TokenStream) -> TokenStream {
     match output_kind {
-        OutputKind::TypedResult { .. } => quote! {
+        OutputKind::TypedResult => quote! {
             match #call_user {
                 Ok(ok_value) => match grunt_guest::codex::encode(&ok_value) {
                     Ok(bytes) => Ok(bytes),
@@ -171,15 +171,12 @@ fn parse_result_type(ty: &Type) -> syn::Result<OutputKind> {
     };
 
     let mut result_args = args.args.iter();
-    let Some(syn::GenericArgument::Type(ok)) = result_args.next() else {
+    if !matches!(result_args.next(), Some(GenericArgument::Type(_))) {
         return Err(Error::new_spanned(ty, "missing `Ok` type parameter"));
-    };
-    let Some(syn::GenericArgument::Type(err)) = result_args.next() else {
+    }
+    if !matches!(result_args.next(), Some(GenericArgument::Type(_))) {
         return Err(Error::new_spanned(ty, "missing `Err` type parameter"));
-    };
+    }
 
-    Ok(OutputKind::TypedResult {
-        _ok: Box::new(ok.clone()),
-        _err: Box::new(err.clone()),
-    })
+    Ok(OutputKind::TypedResult)
 }
