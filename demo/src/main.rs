@@ -34,6 +34,8 @@ enum Commands {
         #[command(subcommand)]
         command: CacheCommand,
     },
+    /// Print API documentation for scripts.
+    ApiDocs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -57,16 +59,18 @@ async fn main() -> ExitCode {
 
 async fn run_cli() -> Result<ExitCode> {
     let cli = Cli::parse();
-    let config = demo_config(cli.root_dir, cli.no_warmup);
 
     match cli.command {
-        Commands::Run { script_file } => run_script(&config, &script_file).await,
+        Commands::Run { script_file } => {
+            run_script(demo_config(cli.root_dir, cli.no_warmup), &script_file).await
+        }
         Commands::Cache {
             command: CacheCommand::Reset,
-        } => reset_cache(&config).await,
+        } => reset_cache(demo_config(cli.root_dir, cli.no_warmup)).await,
         Commands::Cache {
             command: CacheCommand::Info,
-        } => cache_info(&config).await,
+        } => cache_info(demo_config(cli.root_dir, cli.no_warmup)).await,
+        Commands::ApiDocs => api_docs_cmd(demo_config(cli.root_dir, cli.no_warmup)).await,
     }
 }
 
@@ -79,11 +83,11 @@ fn demo_config(root_dir: PathBuf, skip_warmup: bool) -> GruntConfig<()> {
     config
 }
 
-async fn run_script(config: &GruntConfig<()>, script_file: &Path) -> Result<ExitCode> {
+async fn run_script(config: GruntConfig<()>, script_file: &Path) -> Result<ExitCode> {
     let source = fs::read_to_string(script_file)
         .with_context(|| format!("failed to read script {}", script_file.display()))?;
 
-    let grunt = Grunt::new(clone_config(config)).await?;
+    let grunt = Grunt::new(config).await?;
     let compiled = match grunt.prepare(source).await {
         Ok(compiled) => compiled,
         Err(err) => return Ok(print_error(err)),
@@ -99,23 +103,30 @@ async fn run_script(config: &GruntConfig<()>, script_file: &Path) -> Result<Exit
     }
 }
 
-async fn reset_cache(config: &GruntConfig<()>) -> Result<ExitCode> {
+async fn reset_cache(config: GruntConfig<()>) -> Result<ExitCode> {
     if config.root_dir.exists() {
         fs::remove_dir_all(&config.root_dir)
             .with_context(|| format!("failed to remove {}", config.root_dir.display()))?;
     }
 
-    let grunt = Grunt::new(clone_config(config)).await?;
+    let grunt = Grunt::new(config).await?;
     drop(grunt);
     println!("cache reset");
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cache_info(config: &GruntConfig<()>) -> Result<ExitCode> {
-    let grunt = Grunt::new(clone_config(config)).await?;
+async fn cache_info(config: GruntConfig<()>) -> Result<ExitCode> {
+    let grunt = Grunt::new(config).await?;
     let (count, bytes) = grunt.cache_stats()?;
     println!("artifacts: {count}");
     println!("bytes: {bytes}");
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn api_docs_cmd(config: GruntConfig<()>) -> Result<ExitCode> {
+    let grunt = Grunt::new(config).await?;
+    let docs = grunt.api_docs().await?;
+    print!("{}", docs.render());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -155,24 +166,4 @@ fn print_error(err: GruntError) -> ExitCode {
         }
     }
     ExitCode::from(1)
-}
-
-fn clone_config(config: &GruntConfig<()>) -> GruntConfig<()> {
-    GruntConfig {
-        root_dir: config.root_dir.clone(),
-        max_concurrent_builds: config.max_concurrent_builds,
-        workspace_mode: config.workspace_mode,
-        template: config.template.clone(),
-        wasi_policy: config.wasi_policy.clone(),
-        host: Box::new(()),
-        execution_timeout: config.execution_timeout,
-        max_memory_bytes: config.max_memory_bytes,
-        max_table_elements: config.max_table_elements,
-        cache_max_bytes: config.cache_max_bytes,
-        cache_ttl: config.cache_ttl,
-        max_component_cache_entries: config.max_component_cache_entries,
-        epoch_interval: config.epoch_interval,
-        gc_interval: config.gc_interval,
-        skip_warmup: config.skip_warmup,
-    }
 }

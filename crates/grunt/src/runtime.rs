@@ -269,6 +269,88 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         self.runtime.cache.stats()
     }
 
+    /// Generate API documentation for the script environment.
+    ///
+    /// Returns an [`ApiDocs`] containing:
+    /// - Host function documentation from [`crate::HostApi::api_docs`] if provided.
+    /// - Ruskel-rendered API skeletons for each template dependency.
+    /// - Helper source files from the template configuration.
+    ///
+    /// Requires the nightly Rust toolchain and `rust-docs-json` component for dependency
+    /// rendering. If ruskel fails to render a dependency, a diagnostic note is included
+    /// in the skeleton field rather than returning an error.
+    ///
+    /// Git dependencies are not rendered; a note is emitted instead.
+    pub async fn api_docs(&self) -> anyhow::Result<crate::apidocs::ApiDocs> {
+        use crate::apidocs::{ApiDocs, DependencyDoc, HelperDoc};
+        use crate::config::DependencySource;
+
+        let host_functions = self.runtime.config.host.api_docs();
+
+        let deps = self.runtime.config.template.dependencies.clone();
+        let dependencies = tokio::task::spawn_blocking(move || {
+            let ruskel = libruskel::Ruskel::new()
+                .with_silent(true)
+                .with_frontmatter(false);
+
+            let mut docs = Vec::new();
+            for dep in &deps {
+                let skeleton = match &dep.source {
+                    DependencySource::CratesIo => {
+                        let target = format!("{}@{}", dep.name, dep.version);
+                        ruskel
+                            .render(&target, false, false, dep.features.clone(), false)
+                            .unwrap_or_else(|err| {
+                                format!("// Could not render {}: {err}", dep.name)
+                            })
+                    }
+                    DependencySource::Path { path } => {
+                        let target = path.to_string_lossy().into_owned();
+                        ruskel
+                            .render(&target, false, false, dep.features.clone(), false)
+                            .unwrap_or_else(|err| {
+                                format!("// Could not render {}: {err}", dep.name)
+                            })
+                    }
+                    DependencySource::Git { url, .. } => {
+                        format!(
+                            "// Git dependency '{}' from {} cannot be rendered automatically.",
+                            dep.name, url
+                        )
+                    }
+                };
+                docs.push(DependencyDoc {
+                    name: dep.name.clone(),
+                    version: dep.version.clone(),
+                    skeleton,
+                });
+            }
+            docs
+        })
+        .await?;
+
+        let helpers = self
+            .runtime
+            .config
+            .template
+            .helpers_src
+            .iter()
+            .map(|(path, src)| HelperDoc {
+                filename: path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+                source: src.clone(),
+            })
+            .collect();
+
+        Ok(ApiDocs {
+            host_functions,
+            dependencies,
+            helpers,
+        })
+    }
+
     /// Compile a script or return a cache hit.
     pub async fn prepare(
         &self,

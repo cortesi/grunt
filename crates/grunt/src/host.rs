@@ -66,6 +66,24 @@ pub trait HostApi<S>: Send + Sync {
         &self,
         registry: &mut HostRegistry<S>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Documentation for host functions exposed to scripts.
+    ///
+    /// Return a string describing the host functions available to scripts. The recommended
+    /// format is a `grunt_guest::declare_host_fns!` block with doc comments:
+    ///
+    /// ```text
+    /// grunt_guest::declare_host_fns! {
+    ///     /// Fetch a user by ID. Returns the user or an error message.
+    ///     fn get_user(id: u64) -> Result<User, String>;
+    /// }
+    /// ```
+    ///
+    /// Any format useful to LLMs is acceptable; this string is embedded verbatim in
+    /// the API documentation returned by [`Grunt::api_docs`].
+    fn api_docs(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Dynamic host function registry.
@@ -209,5 +227,30 @@ mod tests {
     #[test]
     fn noop_host_api_object_safe() {
         let _: Box<dyn HostApi<()>> = Box::new(());
+    }
+
+    #[test]
+    fn host_api_docs_default_is_none() {
+        let api: Box<dyn HostApi<()>> = Box::new(());
+        assert!(api.api_docs().is_none());
+    }
+
+    struct DocHostApi;
+    impl HostApi<()> for DocHostApi {
+        fn register(
+            &self,
+            _: &mut HostRegistry<()>,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+        fn api_docs(&self) -> Option<String> {
+            Some("grunt_guest::declare_host_fns! { fn ping() -> Result<(), String>; }".into())
+        }
+    }
+
+    #[test]
+    fn host_api_docs_can_be_overridden() {
+        let api: Box<dyn HostApi<()>> = Box::new(DocHostApi);
+        assert!(api.api_docs().is_some());
     }
 }
