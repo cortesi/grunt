@@ -157,8 +157,8 @@ fn print_error(err: GruntError) -> ExitCode {
         GruntError::Timeout => {
             eprintln!("timeout");
         }
-        GruntError::HostError(err) => {
-            eprintln!("host_error");
+        GruntError::Internal(err) => {
+            eprintln!("internal_error");
             eprintln!("{err:#}");
         }
         err => {

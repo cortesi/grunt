@@ -64,12 +64,10 @@ impl<S: Send + Sync + 'static> ComponentCache<S> {
         let max_entries = self.max_entries;
         tokio::task::spawn_blocking(move || {
             let component = Component::new(&engine, &bytes).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("failed to deserialize component: {err}"))
+                GruntError::internal(format!("failed to deserialize component: {err}"))
             })?;
             let instance_pre = Arc::new(linker.instantiate_pre(&component).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!(
-                    "failed to pre-instantiate component: {err}"
-                ))
+                GruntError::internal(format!("failed to pre-instantiate component: {err}"))
             })?);
             let mut cache = inner.lock().expect("cache lock");
             if cache.len() >= max_entries {
@@ -79,7 +77,7 @@ impl<S: Send + Sync + 'static> ComponentCache<S> {
             Ok(instance_pre)
         })
         .await
-        .map_err(|err| GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}")))?
+        .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))?
     }
 
     /// Drop one component from in-memory cache.

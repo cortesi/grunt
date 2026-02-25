@@ -39,9 +39,10 @@ pub async fn compile_workspace(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let output = command.output().await.map_err(|err| {
-        GruntError::HostError(anyhow::anyhow!("failed to run cargo build: {err}"))
-    })?;
+    let output = command
+        .output()
+        .await
+        .map_err(|err| GruntError::internal(format!("failed to run cargo build: {err}")))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -55,14 +56,14 @@ pub async fn compile_workspace(
         .artifact_path
         .unwrap_or_else(|| slot_dir.join("target/wasm32-wasip2/debug/grunt_script.wasm"));
     let bytes = tokio::fs::read(&wasm_path).await.map_err(|err| {
-        GruntError::HostError(anyhow::anyhow!(
+        GruntError::internal(format!(
             "compiled artifact missing at {}: {err}",
             wasm_path.display()
         ))
     })?;
 
     if bytes.len() as u64 > policy.max_artifact_bytes {
-        return Err(GruntError::HostError(anyhow::anyhow!(
+        return Err(GruntError::internal(format!(
             "artifact exceeds max_artifact_bytes ({} > {})",
             bytes.len(),
             policy.max_artifact_bytes
@@ -73,14 +74,12 @@ pub async fn compile_workspace(
     let is_valid =
         tokio::task::spawn_blocking(move || Component::new(&engine, &bytes_clone).is_ok())
             .await
-            .map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}"))
-            })?;
+            .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))?;
 
     if !is_valid {
-        return Err(GruntError::HostError(anyhow::anyhow!(
-            "compiled artifact did not match expected world shape"
-        )));
+        return Err(GruntError::internal(
+            "compiled artifact did not match expected world shape".to_string(),
+        ));
     }
 
     Ok(CompileOutput {

@@ -40,7 +40,7 @@ fn execute() -> Result<u64, String> {
         for entry in walk(&artifacts_root).expect("walk artifacts") {
             assert_ne!(
                 entry.extension().and_then(std::ffi::OsStr::to_str),
-                Some("tmp")
+                Some("tmp"),
             );
         }
     }
@@ -74,8 +74,8 @@ fn execute() -> Result<(), String> {
     let err = grunt
         .prepare(source)
         .await
-        .expect_err("expected host error");
-    assert!(matches!(err, GruntError::HostError(_)), "err: {err}");
+        .expect_err("expected internal error");
+    assert!(matches!(err, GruntError::Internal(_)), "err: {err}");
 }
 
 #[tokio::test]
@@ -145,7 +145,7 @@ fn execute() -> Result<u32, String> {
     assert_eq!(value, 7);
 }
 
-fn walk(root: &std::path::Path) -> anyhow::Result<Vec<std::path::PathBuf>> {
+fn walk(root: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;

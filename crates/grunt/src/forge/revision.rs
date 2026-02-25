@@ -27,7 +27,7 @@ pub fn compute<S>(config: &GruntConfig<S>, rustc_version: &str) -> Result<[u8; 3
         }
 
         if let DependencySource::Path { path } = &dep.source {
-            let fingerprint = fingerprint_path_dependency(path).map_err(GruntError::HostError)?;
+            let fingerprint = fingerprint_path_dependency(path)?;
             feed_bytes(&mut hasher, &fingerprint);
         }
     }
@@ -65,7 +65,7 @@ fn feed_bytes(hasher: &mut Sha256, value: &[u8]) {
     hasher.update(value);
 }
 
-fn fingerprint_path_dependency(path: &Path) -> anyhow::Result<[u8; 32]> {
+fn fingerprint_path_dependency(path: &Path) -> Result<[u8; 32], GruntError> {
     let mut files = Vec::new();
     let mut visited = BTreeSet::new();
     collect_files(path, &mut visited, &mut files)?;
@@ -73,7 +73,8 @@ fn fingerprint_path_dependency(path: &Path) -> anyhow::Result<[u8; 32]> {
 
     let mut hasher = Sha256::new();
     for file in files {
-        let content = fs::read(&file)?;
+        let content = fs::read(&file)
+            .map_err(|e| GruntError::internal(format!("failed to read {}: {e}", file.display())))?;
         let mut entry = Sha256::new();
         entry.update(file.to_string_lossy().as_bytes());
         entry.update(&content);
@@ -88,9 +89,13 @@ fn collect_files(
     path: &Path,
     visited_dirs: &mut BTreeSet<PathBuf>,
     out: &mut Vec<PathBuf>,
-) -> anyhow::Result<()> {
-    let canonical = path.canonicalize()?;
-    let metadata = fs::metadata(&canonical)?;
+) -> Result<(), GruntError> {
+    let canonical = path.canonicalize().map_err(|e| {
+        GruntError::internal(format!("failed to canonicalize {}: {e}", path.display()))
+    })?;
+    let metadata = fs::metadata(&canonical).map_err(|e| {
+        GruntError::internal(format!("failed to stat {}: {e}", canonical.display()))
+    })?;
     if metadata.is_file() {
         out.push(canonical);
         return Ok(());
@@ -100,8 +105,12 @@ fn collect_files(
         return Ok(());
     }
 
-    for entry in fs::read_dir(canonical)? {
-        let entry = entry?;
+    for entry in fs::read_dir(&canonical).map_err(|e| {
+        GruntError::internal(format!("failed to read dir {}: {e}", canonical.display()))
+    })? {
+        let entry = entry.map_err(|e| {
+            GruntError::internal(format!("dir entry error in {}: {e}", canonical.display()))
+        })?;
         let child = entry.path();
 
         let name = entry.file_name();
@@ -110,10 +119,15 @@ fn collect_files(
             continue;
         }
 
-        if fs::metadata(&child)?.is_dir() {
+        if fs::metadata(&child)
+            .map_err(|e| GruntError::internal(format!("failed to stat {}: {e}", child.display())))?
+            .is_dir()
+        {
             collect_files(&child, visited_dirs, out)?;
         } else {
-            out.push(child.canonicalize()?);
+            out.push(child.canonicalize().map_err(|e| {
+                GruntError::internal(format!("failed to canonicalize {}: {e}", child.display()))
+            })?);
         }
     }
 

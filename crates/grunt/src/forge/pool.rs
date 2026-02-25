@@ -35,18 +35,17 @@ impl FixedWorkspacePool {
         max_concurrent_builds: usize,
     ) -> Result<Self, GruntError> {
         let slots_root = root_dir.join("workspace").join("pool").join(revision_hex);
-        fs::create_dir_all(&slots_root).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("failed to create pool dir: {err}"))
-        })?;
+        fs::create_dir_all(&slots_root)
+            .map_err(|err| GruntError::internal(format!("failed to create pool dir: {err}")))?;
 
         let mut idle = Vec::new();
         let mut next_slot = 0_usize;
 
-        for entry in fs::read_dir(&slots_root).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("failed to scan pool dir: {err}"))
-        })? {
-            let entry = entry
-                .map_err(|err| GruntError::HostError(anyhow::anyhow!("pool entry error: {err}")))?;
+        for entry in fs::read_dir(&slots_root)
+            .map_err(|err| GruntError::internal(format!("failed to scan pool dir: {err}")))?
+        {
+            let entry =
+                entry.map_err(|err| GruntError::internal(format!("pool entry error: {err}")))?;
             let path = entry.path();
             if !path.is_dir() {
                 continue;
@@ -85,7 +84,7 @@ impl FixedWorkspacePool {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|err| GruntError::HostError(anyhow::anyhow!("semaphore closed: {err}")))?;
+            .map_err(|err| GruntError::internal(format!("semaphore closed: {err}")))?;
 
         let slot = if let Some(slot) = self.inner.idle.lock().expect("idle lock").pop() {
             slot
@@ -101,9 +100,7 @@ impl FixedWorkspacePool {
             let slot_path_clone = slot_path.clone();
             tokio::task::spawn_blocking(move || initialize_slot(&template_dir, &slot_path_clone))
                 .await
-                .map_err(|err| {
-                    GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}"))
-                })??;
+                .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))??;
             slot_path
         };
 
@@ -177,28 +174,26 @@ impl Drop for OwnedSlot {
 
 fn initialize_slot(template_dir: &Path, slot_path: &Path) -> Result<(), GruntError> {
     if slot_path.exists() {
-        fs::remove_dir_all(slot_path).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("failed to remove stale slot: {err}"))
-        })?;
+        fs::remove_dir_all(slot_path)
+            .map_err(|err| GruntError::internal(format!("failed to remove stale slot: {err}")))?;
     }
 
     if let Err(err) = copy_dir_all(template_dir, slot_path) {
         let _ = fs::remove_dir_all(slot_path);
-        return Err(GruntError::HostError(anyhow::anyhow!(
+        return Err(GruntError::internal(format!(
             "failed to initialize slot: {err}"
         )));
     }
 
     write_slot_lib_name(slot_path)?;
 
-    fs::write(slot_path.join(SLOT_MARKER), b"ready").map_err(|err| {
-        GruntError::HostError(anyhow::anyhow!("failed to mark slot ready: {err}"))
-    })?;
+    fs::write(slot_path.join(SLOT_MARKER), b"ready")
+        .map_err(|err| GruntError::internal(format!("failed to mark slot ready: {err}")))?;
 
     Ok(())
 }
 
-fn copy_dir_all(src: &Path, dst: &Path) -> anyhow::Result<()> {
+fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
@@ -229,7 +224,7 @@ fn copy_dir_all(src: &Path, dst: &Path) -> anyhow::Result<()> {
 fn write_slot_lib_name(slot_path: &Path) -> Result<(), GruntError> {
     let manifest_path = slot_path.join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path).map_err(|err| {
-        GruntError::HostError(anyhow::anyhow!(
+        GruntError::internal(format!(
             "failed to read slot manifest {}: {err}",
             manifest_path.display()
         ))
@@ -245,14 +240,14 @@ fn write_slot_lib_name(slot_path: &Path) -> Result<(), GruntError> {
     let updated = manifest.replacen(needle, &replacement, 1);
 
     if updated == manifest {
-        return Err(GruntError::HostError(anyhow::anyhow!(
+        return Err(GruntError::internal(format!(
             "failed to locate [lib] section in {}",
             manifest_path.display()
         )));
     }
 
     fs::write(&manifest_path, updated).map_err(|err| {
-        GruntError::HostError(anyhow::anyhow!(
+        GruntError::internal(format!(
             "failed to update slot manifest {}: {err}",
             manifest_path.display()
         ))

@@ -36,10 +36,10 @@ where
     let cache = artifact_cache.clone();
     let lookup_result = tokio::task::spawn_blocking(move || cache.lookup(script_id))
         .await
-        .map_err(|err| GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}")))?;
+        .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))?;
 
     let Some((component_bytes, _warnings)) = lookup_result? else {
-        return Err(GruntError::HostError(anyhow::anyhow!(
+        return Err(GruntError::internal(format!(
             "artifact not found for script {}",
             hex::encode(script_id)
         )));
@@ -99,24 +99,23 @@ where
     )?;
 
     let payload = codex::encode(&req)
-        .map_err(|err| GruntError::HostError(anyhow::anyhow!("request encode failed: {err}")))?;
+        .map_err(|err| GruntError::internal(format!("request encode failed: {err}")))?;
 
     let instance = instance_pre
         .instantiate_async(&mut store)
         .await
-        .map_err(|err| GruntError::HostError(anyhow::anyhow!("instantiation failed: {err}")))?;
+        .map_err(|err| GruntError::internal(format!("instantiation failed: {err}")))?;
 
     let execute = instance
         .get_typed_func::<(Vec<u8>,), (Result<Vec<u8>, Vec<u8>>,)>(&mut store, "execute")
-        .map_err(|err| GruntError::HostError(anyhow::anyhow!("export lookup failed: {err}")))?;
+        .map_err(|err| GruntError::internal(format!("export lookup failed: {err}")))?;
 
     let call_result = execute.call_async(&mut store, (payload,)).await;
 
     match call_result {
         Ok((Ok(bytes),)) => {
-            let result = codex::decode::<Res>(&bytes).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("response decode failed: {err}"))
-            });
+            let result = codex::decode::<Res>(&bytes)
+                .map_err(|err| GruntError::internal(format!("response decode failed: {err}")));
             tracing::info!(
                 result = if result.is_ok() { "success" } else { "host_error" },
                 duration_ms = execute_start.elapsed().as_millis() as u64,
@@ -180,13 +179,11 @@ where
 {
     let mut linker = Linker::new(engine_runtime.engine());
     add_to_linker_async(&mut linker)
-        .map_err(|err| GruntError::HostError(anyhow::anyhow!("add wasi linker failed: {err}")))?;
+        .map_err(|err| GruntError::internal(format!("add wasi linker failed: {err}")))?;
 
     linker
         .instance("grunt:runtime/host")
-        .map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("linker host instance failed: {err}"))
-        })?
+        .map_err(|err| GruntError::internal(format!("linker host instance failed: {err}")))?
         .func_wrap_async(
             "call",
             move |mut store: StoreContextMut<'_, StoreData<S>>,
@@ -197,9 +194,7 @@ where
                 })
             },
         )
-        .map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("linker call registration failed: {err}"))
-        })?;
+        .map_err(|err| GruntError::internal(format!("linker call registration failed: {err}")))?;
 
     Ok(linker)
 }

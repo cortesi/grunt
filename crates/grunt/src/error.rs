@@ -1,7 +1,5 @@
 //! Error and diagnostic model.
 
-use std::fmt::{Display, Formatter};
-
 use serde::{Deserialize, Serialize};
 
 use crate::codex;
@@ -135,25 +133,34 @@ pub struct RawOutput {
 }
 
 /// Error encountered when decoding a payload.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("decode error: {0}")]
 pub struct DecodeError(String);
 
-impl std::fmt::Display for DecodeError {
+// Private string-backed error for GruntError::internal().
+#[derive(Debug)]
+struct StrError(String);
+
+impl std::fmt::Display for StrError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "decode error: {}", self.0)
+        f.write_str(&self.0)
     }
 }
-impl std::error::Error for DecodeError {}
+
+impl std::error::Error for StrError {}
 
 /// Top-level error type returned by Grunt.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum GruntError {
     /// Compilation failed.
+    #[error("compile error ({} errors, {} warnings)", .0.summary.errors, .0.summary.warnings)]
     CompileError(CompileReport),
     /// Guest returned a typed error payload.
+    #[error("guest returned an error payload")]
     GuestError(Vec<u8>),
     /// Guest trap.
+    #[error("trap: {message}")]
     Trap {
         /// Trap message.
         message: String,
@@ -161,12 +168,19 @@ pub enum GruntError {
         captured_stderr: String,
     },
     /// Execution timeout.
+    #[error("execution timed out")]
     Timeout,
-    /// Host-side error.
-    HostError(anyhow::Error),
+    /// Internal host-side error.
+    #[error("internal error: {0}")]
+    Internal(Box<dyn std::error::Error + Send + Sync + 'static>),
 }
 
 impl GruntError {
+    /// Create an `Internal` error from a string message.
+    pub(crate) fn internal(msg: impl Into<String>) -> Self {
+        Self::Internal(Box::new(StrError(msg.into())))
+    }
+
     /// Build a synthetic compile error report for validation failures.
     pub(crate) fn synthetic_compile_error(message: impl Into<String>, line: u32) -> Self {
         let message = message.into();
@@ -215,24 +229,6 @@ impl GruntError {
         }
     }
 }
-
-impl Display for GruntError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::CompileError(report) => write!(
-                f,
-                "compile error ({} errors, {} warnings)",
-                report.summary.errors, report.summary.warnings
-            ),
-            Self::GuestError(_) => write!(f, "guest returned an error payload"),
-            Self::Trap { message, .. } => write!(f, "trap: {message}"),
-            Self::Timeout => write!(f, "execution timed out"),
-            Self::HostError(err) => write!(f, "host error: {err}"),
-        }
-    }
-}
-
-impl std::error::Error for GruntError {}
 
 #[cfg(test)]
 mod tests {

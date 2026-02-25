@@ -149,14 +149,12 @@ pub struct Grunt<S: Send + Sync + 'static> {
 impl<S: Send + Sync + 'static> Grunt<S> {
     /// Initialize a Grunt instance.
     pub async fn new(config: GruntConfig<S>) -> Result<Self, GruntError> {
-        fs::create_dir_all(&config.root_dir).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("failed to create root_dir: {err}"))
-        })?;
-        fs::create_dir_all(config.root_dir.join("cache")).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("failed to create cache dir: {err}"))
-        })?;
+        fs::create_dir_all(&config.root_dir)
+            .map_err(|err| GruntError::internal(format!("failed to create root_dir: {err}")))?;
+        fs::create_dir_all(config.root_dir.join("cache"))
+            .map_err(|err| GruntError::internal(format!("failed to create cache dir: {err}")))?;
         fs::create_dir_all(config.root_dir.join("workspace")).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("failed to create workspace dir: {err}"))
+            GruntError::internal(format!("failed to create workspace dir: {err}"))
         })?;
 
         let toolchain = check_toolchain().await?;
@@ -168,13 +166,13 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             .write(true)
             .open(&lock_path)
             .map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!(
+                GruntError::internal(format!(
                     "failed to open lock file {}: {err}",
                     lock_path.display()
                 ))
             })?;
         lock_file.try_lock_exclusive().map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!(
+            GruntError::internal(format!(
                 "failed to acquire lock file {} (another process may be using this root_dir): {err}",
                 lock_path.display()
             ))
@@ -192,13 +190,13 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             .join("../grunt-guest")
             .canonicalize()
             .map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("failed to resolve grunt-guest path: {err}"))
+                GruntError::internal(format!("failed to resolve grunt-guest path: {err}"))
             })?;
 
         if marker_value.as_deref() != Some(revision_hex.as_str()) || !template_dir.exists() {
             template::generate_template(&config.template, &template_dir, &grunt_guest_path)?;
             fs::write(&startup_marker, &revision_hex).map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!(
+                GruntError::internal(format!(
                     "failed to write startup marker {}: {err}",
                     startup_marker.display()
                 ))
@@ -226,9 +224,10 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         )?);
 
         let mut host_registry = HostRegistry::new();
-        config.host.register(&mut host_registry).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("host registration failed: {err}"))
-        })?;
+        config
+            .host
+            .register(&mut host_registry)
+            .map_err(|err| GruntError::internal(format!("host registration failed: {err}")))?;
 
         let engine = Arc::new(EngineRuntime::new(&config.root_dir, config.epoch_interval)?);
         let linker = Arc::new(crate::vault::execute::build_linker(&engine)?);
@@ -281,7 +280,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
     /// in the skeleton field rather than returning an error.
     ///
     /// Git dependencies are not rendered; a note is emitted instead.
-    pub async fn api_docs(&self) -> anyhow::Result<crate::apidocs::ApiDocs> {
+    pub async fn api_docs(&self) -> Result<crate::apidocs::ApiDocs, GruntError> {
         use crate::apidocs::{ApiDocs, DependencyDoc, HelperDoc};
         use crate::config::DependencySource;
 
@@ -327,7 +326,8 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             }
             docs
         })
-        .await?;
+        .await
+        .map_err(|e| GruntError::internal(format!("spawn_blocking failed: {e}")))?;
 
         let helpers = self
             .runtime
@@ -366,9 +366,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         let cache_key_clone = cache_key;
         let lookup_result = tokio::task::spawn_blocking(move || cache.lookup(cache_key_clone))
             .await
-            .map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}"))
-            })?;
+            .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))?;
 
         if let Some((component_bytes, warnings)) = lookup_result? {
             let component_hash: [u8; 32] = Sha256::digest(&component_bytes).into();
@@ -392,7 +390,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         tokio::fs::write(&script_path, &source)
             .await
             .map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!(
+                GruntError::internal(format!(
                     "failed to write script source to {}: {err}",
                     script_path.display()
                 ))
@@ -435,7 +433,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             )
         })
         .await
-        .map_err(|err| GruntError::HostError(anyhow::anyhow!("spawn_blocking failed: {err}")))??;
+        .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))??;
 
         tracing::info!(
             phase = "build",
@@ -533,9 +531,9 @@ async fn check_toolchain() -> Result<ToolchainInfo, GruntError> {
 
     let targets = command_stdout("rustup", &["target", "list", "--installed"]).await?;
     if !targets.lines().any(|line| line.trim() == "wasm32-wasip2") {
-        return Err(GruntError::HostError(anyhow::anyhow!(
-            "wasm32-wasip2 target missing; run: rustup target add wasm32-wasip2"
-        )));
+        return Err(GruntError::internal(
+            "wasm32-wasip2 target missing; run: rustup target add wasm32-wasip2".to_string(),
+        ));
     }
 
     Ok(ToolchainInfo { rustc, cargo })
@@ -550,7 +548,7 @@ fn build_target_dir<S>(config: &GruntConfig<S>, revision_hex: &str) -> Result<Pa
         WorkspaceMode::SharedSource => config.root_dir.join("workspace/target"),
     };
     fs::create_dir_all(&target_dir).map_err(|err| {
-        GruntError::HostError(anyhow::anyhow!(
+        GruntError::internal(format!(
             "failed to create cargo target dir {}: {err}",
             target_dir.display()
         ))
@@ -566,14 +564,12 @@ async fn cargo_fetch(template_dir: &Path) -> Result<(), GruntError> {
         .arg(&manifest)
         .output()
         .await
-        .map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("failed to run cargo fetch: {err}"))
-        })?;
+        .map_err(|err| GruntError::internal(format!("failed to run cargo fetch: {err}")))?;
 
     if output.status.success() {
         Ok(())
     } else {
-        Err(GruntError::HostError(anyhow::anyhow!(
+        Err(GruntError::internal(format!(
             "cargo fetch failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )))
@@ -585,14 +581,12 @@ async fn command_stdout(program: &str, args: &[&str]) -> Result<String, GruntErr
         .args(args)
         .output()
         .await
-        .map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("failed to run `{program}`: {err}"))
-        })?;
+        .map_err(|err| GruntError::internal(format!("failed to run `{program}`: {err}")))?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
-        Err(GruntError::HostError(anyhow::anyhow!(
+        Err(GruntError::internal(format!(
             "`{program}` failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )))
@@ -639,12 +633,11 @@ fn cleanup_stale_revisions<S: Send + Sync + 'static>(
     let pool_root = runtime.config.root_dir.join("workspace").join("pool");
 
     if pool_root.exists() {
-        for entry in fs::read_dir(&pool_root).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!("failed to scan pool root: {err}"))
-        })? {
-            let entry = entry.map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("pool root entry error: {err}"))
-            })?;
+        for entry in fs::read_dir(&pool_root)
+            .map_err(|err| GruntError::internal(format!("failed to scan pool root: {err}")))?
+        {
+            let entry = entry
+                .map_err(|err| GruntError::internal(format!("pool root entry error: {err}")))?;
             let path = entry.path();
             if !path.is_dir() {
                 continue;

@@ -32,13 +32,13 @@ impl EngineRuntime {
 
         let cache_dir = root_dir.join("cache").join("wasmtime");
         fs::create_dir_all(&cache_dir).map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!(
+            GruntError::internal(format!(
                 "failed to create wasmtime cache dir {}: {err}",
                 cache_dir.display()
             ))
         })?;
         let cache_dir = cache_dir.canonicalize().map_err(|err| {
-            GruntError::HostError(anyhow::anyhow!(
+            GruntError::internal(format!(
                 "failed to canonicalize wasmtime cache dir {}: {err}",
                 cache_dir.display()
             ))
@@ -47,11 +47,11 @@ impl EngineRuntime {
         let mut cache_config = CacheConfig::new();
         cache_config.with_directory(cache_dir);
         let cache = Cache::new(cache_config)
-            .map_err(|err| GruntError::HostError(anyhow::anyhow!("cache init failed: {err}")))?;
+            .map_err(|err| GruntError::internal(format!("cache init failed: {err}")))?;
         config.cache(Some(cache));
 
         let engine = Engine::new(&config)
-            .map_err(|err| GruntError::HostError(anyhow::anyhow!("engine init failed: {err}")))?;
+            .map_err(|err| GruntError::internal(format!("engine init failed: {err}")))?;
 
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let epoch_counter = Arc::new(AtomicU64::new(0));
@@ -73,9 +73,7 @@ impl EngineRuntime {
                     }
                 }
             })
-            .map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!("failed to spawn ticker: {err}"))
-            })?;
+            .map_err(|err| GruntError::internal(format!("failed to spawn ticker: {err}")))?;
 
         Ok(Self {
             engine,

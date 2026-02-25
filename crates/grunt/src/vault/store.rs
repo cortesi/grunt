@@ -28,7 +28,7 @@ impl ResourceLimiter for GruntResourceLimiter {
         _current: usize,
         desired: usize,
         _maximum: Option<usize>,
-    ) -> anyhow::Result<bool> {
+    ) -> wasmtime::Result<bool> {
         Ok(desired <= self.max_memory_bytes)
     }
 
@@ -37,7 +37,7 @@ impl ResourceLimiter for GruntResourceLimiter {
         _current: usize,
         desired: usize,
         _maximum: Option<usize>,
-    ) -> anyhow::Result<bool> {
+    ) -> wasmtime::Result<bool> {
         Ok(desired <= self.max_table_elements as usize)
     }
 
@@ -129,10 +129,7 @@ where
         builder
             .preopened_dir(path, "/", DirPerms::READ, FilePerms::READ)
             .map_err(|err| {
-                GruntError::HostError(anyhow::anyhow!(
-                    "failed to preopen path {}: {err}",
-                    path.display()
-                ))
+                GruntError::internal(format!("failed to preopen path {}: {err}", path.display()))
             })?;
     }
 

@@ -10,7 +10,6 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-anyhow.workspace = true
 cargo_metadata.workspace = true
 fs2.workspace = true
 hex.workspace = true
@@ -20,6 +19,7 @@ postcard.workspace = true
 proc-macro2.workspace = true
 redb.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
