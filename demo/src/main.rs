@@ -7,8 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use grunt::config::TemplateSpec;
-use grunt::{Grunt, GruntConfig, GruntError, WasiPolicy};
+use grunt::{Grunt, GruntConfig, GruntError, TemplateSpec, WasiPolicy};
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Grunt demo CLI")]
@@ -126,11 +125,12 @@ fn print_error(err: GruntError) -> ExitCode {
             eprintln!("compile_error");
             eprintln!("{}", report.to_json());
         }
-        GruntError::GuestError(bytes) => {
+        err @ GruntError::GuestError(_) => {
             eprintln!("guest_error");
-            match grunt::codex::decode::<String>(&bytes) {
-                Ok(value) => eprintln!("{value}"),
-                Err(decode_err) => eprintln!("failed to decode guest error: {decode_err}"),
+            match err.as_guest_error::<String>() {
+                Some(Ok(value)) => eprintln!("{value}"),
+                Some(Err(decode_err)) => eprintln!("failed to decode guest error: {decode_err}"),
+                None => unreachable!(),
             }
         }
         GruntError::Trap {
@@ -149,6 +149,9 @@ fn print_error(err: GruntError) -> ExitCode {
         GruntError::HostError(err) => {
             eprintln!("host_error");
             eprintln!("{err:#}");
+        }
+        err => {
+            eprintln!("error: {err}");
         }
     }
     ExitCode::from(1)

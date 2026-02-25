@@ -62,7 +62,10 @@ fn encode_fallback(message: &str) -> codex::Bytes {
 /// Integrator extension trait for host registration.
 pub trait HostApi<S>: Send + Sync {
     /// Register host functions in the provided registry.
-    fn register(&self, registry: &mut HostRegistry<S>) -> anyhow::Result<()>;
+    fn register(
+        &self,
+        registry: &mut HostRegistry<S>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 }
 
 /// Dynamic host function registry.
@@ -114,7 +117,7 @@ where
     }
 
     /// Dispatch a host call by name.
-    pub async fn dispatch(
+    pub(crate) async fn dispatch(
         &self,
         name: &str,
         payload: &[u8],
@@ -139,7 +142,10 @@ where
 }
 
 impl<S: Send + Sync + 'static> HostApi<S> for () {
-    fn register(&self, _: &mut HostRegistry<S>) -> anyhow::Result<()> {
+    fn register(
+        &self,
+        _: &mut HostRegistry<S>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(())
     }
 }

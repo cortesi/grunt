@@ -1,11 +1,11 @@
 //! Grunt host runtime crate.
 
-pub mod codex;
-pub mod config;
-pub mod error;
+pub(crate) mod codex;
+pub(crate) mod config;
+pub(crate) mod error;
 pub(crate) mod forge;
-pub mod grunt;
-pub mod host;
+pub(crate) mod host;
+pub(crate) mod runtime;
 pub(crate) mod vault;
 
 pub use config::{
@@ -13,11 +13,11 @@ pub use config::{
     WasiPolicy, WorkspaceMode,
 };
 pub use error::{
-    CodeFrame, CompileReport, Diagnostic, DiagnosticLevel, DiagnosticSpan, DiagnosticSummary,
-    GruntError, RawOutput, ToolchainInfo,
+    CodeFrame, CompileReport, DecodeError, Diagnostic, DiagnosticLevel, DiagnosticSpan,
+    DiagnosticSummary, GruntError, RawOutput, ToolchainInfo,
 };
-pub use grunt::{CompiledScript, Grunt, PreparedScript, ScriptId};
 pub use host::{HostApi, HostRegistry};
+pub use runtime::{CompiledScript, Grunt, PreparedScript, ScriptId};
 
 #[cfg(test)]
 mod tests {

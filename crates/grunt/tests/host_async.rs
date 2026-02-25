@@ -15,7 +15,10 @@ struct HostState {
 struct AsyncHostApi;
 
 impl HostApi<HostState> for AsyncHostApi {
-    fn register(&self, registry: &mut HostRegistry<HostState>) -> anyhow::Result<()> {
+    fn register(
+        &self,
+        registry: &mut HostRegistry<HostState>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         grunt::register_host_fn!(
             registry,
             "fetch_value",

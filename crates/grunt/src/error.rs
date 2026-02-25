@@ -134,8 +134,20 @@ pub struct RawOutput {
     pub stdout: String,
 }
 
+/// Error encountered when decoding a payload.
+#[derive(Debug)]
+pub struct DecodeError(String);
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "decode error: {}", self.0)
+    }
+}
+impl std::error::Error for DecodeError {}
+
 /// Top-level error type returned by Grunt.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum GruntError {
     /// Compilation failed.
     CompileError(CompileReport),
@@ -156,7 +168,7 @@ pub enum GruntError {
 
 impl GruntError {
     /// Build a synthetic compile error report for validation failures.
-    pub fn synthetic_compile_error(message: impl Into<String>, line: u32) -> Self {
+    pub(crate) fn synthetic_compile_error(message: impl Into<String>, line: u32) -> Self {
         let message = message.into();
         let diagnostic = Diagnostic {
             level: DiagnosticLevel::Error,
@@ -194,11 +206,11 @@ impl GruntError {
     }
 
     /// Decode `GuestError` bytes into a typed error value.
-    pub fn as_guest_error<E: serde::de::DeserializeOwned>(
-        &self,
-    ) -> Option<Result<E, codex::Error>> {
+    pub fn as_guest_error<E: serde::de::DeserializeOwned>(&self) -> Option<Result<E, DecodeError>> {
         match self {
-            Self::GuestError(bytes) => Some(codex::decode(bytes)),
+            Self::GuestError(bytes) => {
+                Some(codex::decode(bytes).map_err(|e| DecodeError(e.to_string())))
+            }
             _ => None,
         }
     }

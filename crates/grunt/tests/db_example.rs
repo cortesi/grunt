@@ -45,7 +45,10 @@ type DbState = Arc<tokio::sync::Mutex<DbInner>>;
 struct DbHostApi;
 
 impl HostApi<DbState> for DbHostApi {
-    fn register(&self, registry: &mut HostRegistry<DbState>) -> anyhow::Result<()> {
+    fn register(
+        &self,
+        registry: &mut HostRegistry<DbState>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         grunt::register_host_fn!(
             registry,
             "fetch_user",

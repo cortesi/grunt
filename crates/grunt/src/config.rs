@@ -138,7 +138,7 @@ pub enum DependencySource {
 
 impl DependencySource {
     /// Return a stable source tag string.
-    pub fn source_tag(&self) -> &'static str {
+    pub(crate) fn source_tag(&self) -> &'static str {
         match self {
             Self::CratesIo => "crates-io",
             Self::Git { .. } => "git",
@@ -147,7 +147,7 @@ impl DependencySource {
     }
 
     /// Return source detail for cargo manifest generation.
-    pub fn cargo_fragment(&self) -> Option<String> {
+    pub(crate) fn cargo_fragment(&self) -> Option<String> {
         match self {
             Self::CratesIo => None,
             Self::Git { url, rev } => {

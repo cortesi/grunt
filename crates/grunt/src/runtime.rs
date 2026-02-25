@@ -95,8 +95,7 @@ impl Debug for ScriptId {
 pub struct CompiledScript<S: Send + Sync + 'static> {
     /// Script identity.
     pub id: ScriptId,
-    /// Hash of component bytes.
-    pub component_hash: [u8; 32],
+    pub(crate) component_hash: [u8; 32],
     /// Compiler warnings.
     pub warnings: Vec<Diagnostic>,
     runtime: Arc<RuntimeState<S>>,
