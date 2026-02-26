@@ -65,8 +65,11 @@ impl CompileReport {
             return out.trim_end().to_owned();
         }
 
-        for diagnostic in &self.diagnostics {
+        for (index, diagnostic) in self.diagnostics.iter().enumerate() {
             let _ = writeln!(out);
+            if index > 0 {
+                let _ = writeln!(out);
+            }
             let _ = write!(out, "{}", render_diagnostic_text(diagnostic));
         }
 
@@ -525,6 +528,44 @@ mod tests {
         assert!(text.contains("src/script.rs:7:5-7:18"));
         assert!(text.contains("context:"));
         assert!(text.contains("7 | let y: u32 = \"no\";"));
+    }
+
+    #[test]
+    fn compile_report_text_separates_diagnostics_with_blank_line() {
+        let report = CompileReport {
+            schema_version: 1,
+            toolchain: ToolchainInfo {
+                rustc: "rustc 1".to_owned(),
+                cargo: "cargo 1".to_owned(),
+            },
+            diagnostics: vec![
+                Diagnostic {
+                    level: DiagnosticLevel::Error,
+                    code: Some("E0001".to_owned()),
+                    message: "first".to_owned(),
+                    spans: Vec::new(),
+                    rendered: None,
+                },
+                Diagnostic {
+                    level: DiagnosticLevel::Error,
+                    code: Some("E0002".to_owned()),
+                    message: "second".to_owned(),
+                    spans: Vec::new(),
+                    rendered: None,
+                },
+            ],
+            summary: DiagnosticSummary {
+                errors: 2,
+                warnings: 0,
+            },
+            raw: RawOutput {
+                stderr: String::new(),
+                stdout: String::new(),
+            },
+        };
+
+        let text = report.to_text();
+        assert!(text.contains("error[E0001]: first\n\nerror[E0002]: second"));
     }
 
     #[test]

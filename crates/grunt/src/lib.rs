@@ -19,7 +19,7 @@ pub use error::{
     DiagnosticSummary, Error, ErrorDisposition, RawOutput, ToolchainInfo,
 };
 pub use host::{HostApi, HostRegistry};
-pub use runtime::{CacheEntryStat, CompiledScript, Grunt, PreparedScript, ScriptId};
+pub use runtime::{CacheEntryStat, CheckReport, CompiledScript, Grunt, PreparedScript, ScriptId};
 
 #[cfg(test)]
 mod tests {

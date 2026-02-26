@@ -28,6 +28,8 @@ pub struct Config<S> {
     pub max_table_elements: u32,
     /// Maximum artifact cache size.
     pub cache_max_bytes: u64,
+    /// Soft limit for Wasmtime's serialized module cache.
+    pub wasmtime_cache_max_bytes: u64,
     /// Optional artifact TTL.
     pub cache_ttl: Option<Duration>,
     /// Maximum number of compiled WASM components to keep in memory.
@@ -65,6 +67,7 @@ impl<S: Send + Sync + 'static> Default for Config<S> {
             max_memory_bytes: 256 * 1024 * 1024,
             max_table_elements: 10_000,
             cache_max_bytes: 512 * 1024 * 1024,
+            wasmtime_cache_max_bytes: 512 * 1024 * 1024,
             cache_ttl: None,
             max_component_cache_entries: 256,
             epoch_interval: Duration::from_millis(10),

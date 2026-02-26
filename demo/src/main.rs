@@ -36,6 +36,11 @@ enum Commands {
         /// Path to a `.rs` script.
         script_file: PathBuf,
     },
+    /// Compile and validate a script without executing it.
+    Check {
+        /// Path to a `.rs` script.
+        script_file: PathBuf,
+    },
     /// Print cache totals and per-entry sizes.
     Stats,
     /// Cache maintenance and inspection.
@@ -173,6 +178,28 @@ async fn run_script(config: grunt::Config<DemoHostState>, script_file: &Path) ->
     }
 }
 
+async fn check_script(
+    config: grunt::Config<DemoHostState>,
+    script_file: &Path,
+) -> Result<ExitCode> {
+    let source = fs::read_to_string(script_file)
+        .with_context(|| format!("failed to read script {}", script_file.display()))?;
+
+    let grunt = Grunt::new(config).await?;
+    match grunt.check(source).await {
+        Ok(report) => {
+            println!("check_ok");
+            println!("script_id: {}", report.script_id);
+            println!("issues: {}", report.warnings.len());
+            for warning in &report.warnings {
+                print_warning_issue(warning);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(err) => Ok(print_error(err)),
+    }
+}
+
 fn demo_request() -> DemoRequest {
     DemoRequest {
         caller: CallerInfo {
@@ -245,6 +272,24 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn print_warning_issue(diagnostic: &grunt::Diagnostic) {
+    if let Some(code) = &diagnostic.code {
+        println!("warning[{code}]: {}", diagnostic.message.trim());
+    } else {
+        println!("warning: {}", diagnostic.message.trim());
+    }
+
+    for span in &diagnostic.spans {
+        println!(
+            "  at {}:{}:{}-{}:{}",
+            span.file, span.line_start, span.column_start, span.line_end, span.column_end
+        );
+        if let Some(label) = &span.label {
+            println!("    label: {}", label.trim());
+        }
+    }
+}
+
 async fn api_docs_cmd(config: grunt::Config<DemoHostState>) -> Result<ExitCode> {
     let grunt = Grunt::new(config).await?;
     let docs = grunt.api_docs().await?;
@@ -266,6 +311,9 @@ async fn run_cli() -> Result<ExitCode> {
     match cli.command {
         Commands::Run { script_file } => {
             run_script(demo_config(cli.root_dir, cli.no_warmup), &script_file).await
+        }
+        Commands::Check { script_file } => {
+            check_script(demo_config(cli.root_dir, cli.no_warmup), &script_file).await
         }
         Commands::Stats => stats_cmd(demo_config(cli.root_dir, cli.no_warmup)).await,
         Commands::Cache {

@@ -60,6 +60,42 @@ fn run_success_script() {
 }
 
 #[test]
+fn check_success_script() {
+    let root = test_root("check_success");
+    let (ok, output) = run_demo(&root, &["check", "demo/examples/success.rs"]);
+    assert!(ok, "output:\n{output}");
+    assert!(output.contains("check_ok"), "output:\n{output}");
+    assert!(output.contains("script_id: "), "output:\n{output}");
+    assert!(output.contains("issues: 0"), "output:\n{output}");
+}
+
+#[test]
+fn check_compile_error_script() {
+    let root = test_root("check_compile_error");
+    let (ok, output) = run_demo(&root, &["check", "demo/examples/compile_error.rs"]);
+    assert!(!ok, "output:\n{output}");
+    assert!(output.contains("compile_error"), "output:\n{output}");
+    assert!(output.contains("E0308"), "output:\n{output}");
+}
+
+#[test]
+fn check_multi_compile_error_script() {
+    let root = test_root("check_multi_compile_error");
+    let (ok, output) = run_demo(&root, &["check", "demo/examples/multi_compile_error.rs"]);
+    assert!(!ok, "output:\n{output}");
+    assert!(output.contains("compile_error"), "output:\n{output}");
+    assert!(
+        output.contains("summary: 3 error(s), 0 warning(s)"),
+        "output:\n{output}"
+    );
+    assert_eq!(
+        output.matches("error[E0308]").count(),
+        3,
+        "output:\n{output}"
+    );
+}
+
+#[test]
 fn run_compile_error_script() {
     let root = test_root("compile_error");
     let (ok, output) = run_demo(&root, &["run", "demo/examples/compile_error.rs"]);

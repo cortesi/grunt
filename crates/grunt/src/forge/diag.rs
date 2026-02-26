@@ -67,6 +67,7 @@ pub fn parse(
             &mut build_success,
         );
     }
+    diagnostics.retain(|diagnostic| !is_non_actionable_warning(diagnostic));
 
     let summary = DiagnosticSummary {
         errors: diagnostics
@@ -104,6 +105,19 @@ pub fn parse(
         artifact_path,
         report,
     }
+}
+
+fn is_non_actionable_warning(diagnostic: &Diagnostic) -> bool {
+    matches!(diagnostic.level, DiagnosticLevel::Warning)
+        && !diagnostic
+            .spans
+            .iter()
+            .any(|span| is_script_source_file(&span.file))
+}
+
+fn is_script_source_file(file: &str) -> bool {
+    let normalized = file.replace('\\', "/");
+    normalized == "src/script.rs" || normalized.ends_with("/src/script.rs")
 }
 
 fn convert_diagnostic(
@@ -153,9 +167,8 @@ fn convert_diagnostic(
 
 fn map_level(level: CargoDiagnosticLevel) -> DiagnosticLevel {
     match level {
-        CargoDiagnosticLevel::Error
-        | CargoDiagnosticLevel::Ice
-        | CargoDiagnosticLevel::FailureNote => DiagnosticLevel::Error,
+        CargoDiagnosticLevel::Error | CargoDiagnosticLevel::Ice => DiagnosticLevel::Error,
+        CargoDiagnosticLevel::FailureNote => DiagnosticLevel::Note,
         CargoDiagnosticLevel::Warning => DiagnosticLevel::Warning,
         CargoDiagnosticLevel::Note => DiagnosticLevel::Note,
         CargoDiagnosticLevel::Help => DiagnosticLevel::Help,
@@ -268,5 +281,69 @@ mod tests {
         );
         let report = parsed.report.expect("report");
         assert_eq!(report.diagnostics[0].spans[0].file, "host helper `surface`");
+    }
+
+    #[test]
+    fn filters_non_actionable_warning_without_script_span() {
+        let stdout = r#"{"reason":"compiler-message","message":{"message":"unstable feature specified for `-Ctarget-feature`: `atomics`","code":null,"level":"warning","spans":[],"children":[],"rendered":null}}
+{"reason":"build-finished","success":true}
+"#;
+        let parsed = parse(
+            stdout,
+            "",
+            &ToolchainInfo {
+                rustc: "rustc".to_owned(),
+                cargo: "cargo".to_owned(),
+            },
+            &BTreeMap::new(),
+            true,
+        );
+        assert!(parsed.warnings.is_empty());
+        assert!(parsed.report.is_none());
+    }
+
+    #[test]
+    fn keeps_script_warning_with_script_span() {
+        let stdout = r#"{"reason":"compiler-message","message":{"message":"unused variable: `x`","code":{"code":"unused_variables","explanation":null},"level":"warning","spans":[{"file_name":"src/script.rs","byte_start":0,"byte_end":1,"line_start":2,"line_end":2,"column_start":9,"column_end":10,"is_primary":true,"text":[],"label":"unused variable","suggested_replacement":null,"suggestion_applicability":null,"expansion":null}],"children":[],"rendered":null}}
+{"reason":"build-finished","success":true}
+"#;
+        let parsed = parse(
+            stdout,
+            "",
+            &ToolchainInfo {
+                rustc: "rustc".to_owned(),
+                cargo: "cargo".to_owned(),
+            },
+            &BTreeMap::new(),
+            true,
+        );
+        assert_eq!(parsed.warnings.len(), 1);
+        assert!(parsed.report.is_none());
+    }
+
+    #[test]
+    fn failure_note_is_not_counted_as_error() {
+        let stdout = r#"{"reason":"compiler-message","message":{"message":"mismatched types","code":{"code":"E0308","explanation":null},"level":"error","spans":[{"file_name":"src/script.rs","byte_start":0,"byte_end":1,"line_start":11,"line_end":11,"column_start":22,"column_end":36,"is_primary":true,"text":[],"label":"expected `String`, found `u64`","suggested_replacement":null,"suggestion_applicability":null,"expansion":null}],"children":[],"rendered":null}}
+{"reason":"compiler-message","message":{"message":"For more information about this error, try `rustc --explain E0308`.","code":null,"level":"failure-note","spans":[],"children":[],"rendered":null}}
+{"reason":"build-finished","success":false}
+"#;
+        let parsed = parse(
+            stdout,
+            "",
+            &ToolchainInfo {
+                rustc: "rustc".to_owned(),
+                cargo: "cargo".to_owned(),
+            },
+            &BTreeMap::new(),
+            false,
+        );
+        let report = parsed.report.expect("report");
+        assert_eq!(report.summary.errors, 1);
+        assert_eq!(report.summary.warnings, 0);
+        assert_eq!(report.diagnostics.len(), 2);
+        assert!(matches!(
+            report.diagnostics[1].level,
+            super::DiagnosticLevel::Note
+        ));
     }
 }

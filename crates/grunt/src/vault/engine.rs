@@ -24,7 +24,11 @@ pub struct EngineRuntime {
 
 impl EngineRuntime {
     /// Create a configured engine runtime.
-    pub fn new(root_dir: &Path, epoch_interval: Duration) -> Result<Self, Error> {
+    pub fn new(
+        root_dir: &Path,
+        epoch_interval: Duration,
+        wasmtime_cache_max_bytes: u64,
+    ) -> Result<Self, Error> {
         let mut config = Config::new();
         config.async_support(true);
         config.wasm_component_model(true);
@@ -45,7 +49,9 @@ impl EngineRuntime {
         })?;
 
         let mut cache_config = CacheConfig::new();
-        cache_config.with_directory(cache_dir);
+        cache_config
+            .with_directory(cache_dir)
+            .with_files_total_size_soft_limit(wasmtime_cache_max_bytes);
         let cache = Cache::new(cache_config)
             .map_err(|err| Error::internal(format!("cache init failed: {err}")))?;
         config.cache(Some(cache));
@@ -122,7 +128,8 @@ mod tests {
     #[test]
     fn ticker_advances() {
         let root = tempdir().expect("tempdir");
-        let engine = EngineRuntime::new(root.path(), Duration::from_millis(10)).expect("engine");
+        let engine = EngineRuntime::new(root.path(), Duration::from_millis(10), 16 * 1024 * 1024)
+            .expect("engine");
         thread::sleep(Duration::from_millis(50));
         assert!(engine.epoch_count() >= 1);
     }

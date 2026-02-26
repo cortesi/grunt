@@ -104,6 +104,15 @@ pub struct CacheEntryStat {
     pub bytes: u64,
 }
 
+/// Result of checking a script for compile-time issues only.
+#[derive(Debug, Clone)]
+pub struct CheckReport {
+    /// Script identity derived from the cache key.
+    pub script_id: ScriptId,
+    /// Compile warnings emitted while preparing the script.
+    pub warnings: Vec<Diagnostic>,
+}
+
 /// Compiled script handle.
 pub struct CompiledScript<S: Send + Sync + 'static> {
     /// Script identity.
@@ -237,7 +246,11 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             build_host_registry(&config)?;
         let helper_diagnostic_labels = template::helper_diagnostic_labels(&config.template);
 
-        let engine = Arc::new(EngineRuntime::new(&config.root_dir, config.epoch_interval)?);
+        let engine = Arc::new(EngineRuntime::new(
+            &config.root_dir,
+            config.epoch_interval,
+            config.wasmtime_cache_max_bytes,
+        )?);
         let linker = Arc::new(crate::vault::execute::build_linker(&engine)?);
 
         let config = Arc::new(config);
@@ -289,6 +302,15 @@ impl<S: Send + Sync + 'static> Grunt<S> {
                 bytes,
             })
             .collect())
+    }
+
+    /// Compile and validate a script without executing it.
+    pub async fn check(&self, source: impl Into<String>) -> Result<CheckReport, Error> {
+        let compiled = self.prepare(source).await?;
+        Ok(CheckReport {
+            script_id: compiled.id,
+            warnings: compiled.warnings,
+        })
     }
 
     /// Generate API documentation for the script environment.
@@ -359,6 +381,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             .map_err(|err| Error::internal(format!("spawn_blocking failed: {err}")))?;
 
         if let Some((component_bytes, warnings)) = lookup_result? {
+            let warnings = filter_script_warning_diagnostics(warnings);
             let component_hash: [u8; 32] = Sha256::digest(&component_bytes).into();
             tracing::info!(
                 phase = "lookup",
@@ -386,7 +409,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
                 ))
             })?;
 
-        let compile_output = match compile_workspace(
+        let mut compile_output = match compile_workspace(
             slot.path(),
             &self.runtime.build_target_dir,
             &self.runtime.config.template.compile_policy,
@@ -408,6 +431,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
                 return Err(err);
             }
         };
+        compile_output.warnings = filter_script_warning_diagnostics(compile_output.warnings);
 
         let component_hash: [u8; 32] = Sha256::digest(&compile_output.component).into();
 
@@ -713,6 +737,23 @@ fn inject_script_prelude(source: &str, host_declarations: &str) -> String {
     out
 }
 
+fn filter_script_warning_diagnostics(warnings: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    warnings
+        .into_iter()
+        .filter(|warning| {
+            warning
+                .spans
+                .iter()
+                .any(|span| is_script_source_file(&span.file))
+        })
+        .collect()
+}
+
+fn is_script_source_file(file: &str) -> bool {
+    let normalized = file.replace('\\', "/");
+    normalized == "src/script.rs" || normalized.ends_with("/src/script.rs")
+}
+
 fn render_template_script_surface(template_dir: &Path) -> Result<Option<String>, Error> {
     let target = template_dir.to_string_lossy().into_owned();
     let ruskel = libruskel::Ruskel::new()
@@ -796,7 +837,9 @@ fn cleanup_stale_revisions<S: Send + Sync + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{ScriptId, inject_script_prelude};
+    use crate::error::{Diagnostic, DiagnosticLevel, DiagnosticSpan};
+
+    use super::{ScriptId, filter_script_warning_diagnostics, inject_script_prelude};
 
     #[test]
     fn script_id_formats() {
@@ -837,5 +880,38 @@ mod tests {
         let injected = inject_script_prelude(source, host_decls);
 
         assert_eq!(injected, source);
+    }
+
+    #[test]
+    fn filter_script_warning_diagnostics_keeps_only_script_spans() {
+        let warnings = vec![
+            Diagnostic {
+                level: DiagnosticLevel::Warning,
+                code: Some("unused_variables".to_owned()),
+                message: "unused variable".to_owned(),
+                spans: vec![DiagnosticSpan {
+                    file: "src/script.rs".to_owned(),
+                    line_start: 3,
+                    column_start: 5,
+                    line_end: 3,
+                    column_end: 6,
+                    label: Some("unused".to_owned()),
+                    is_primary: true,
+                    code_frame: None,
+                }],
+                rendered: None,
+            },
+            Diagnostic {
+                level: DiagnosticLevel::Warning,
+                code: None,
+                message: "unstable feature specified for `-Ctarget-feature`: `atomics`".to_owned(),
+                spans: Vec::new(),
+                rendered: None,
+            },
+        ];
+
+        let filtered = filter_script_warning_diagnostics(warnings);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].code.as_deref(), Some("unused_variables"));
     }
 }
