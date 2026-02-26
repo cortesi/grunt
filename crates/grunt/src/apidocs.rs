@@ -2,9 +2,8 @@
 
 use proc_macro2::Span;
 use quote::quote;
-use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
-use syn::{Attribute, Error, Meta, Signature, Token, Visibility};
+use syn::{Attribute, Meta, Visibility};
 
 /// Documentation for a single template dependency.
 #[derive(Debug, Clone)]
@@ -22,7 +21,7 @@ pub struct DependencyDoc {
 pub struct ApiDocs {
     /// Entrypoint/macro contract for script authoring.
     pub script_contract: String,
-    /// Host function documentation from [`crate::HostApi::api_docs`], if provided.
+    /// Host function documentation generated from registered host functions.
     pub host_functions: Option<String>,
     /// Direct script-visible dependency crates.
     pub dependencies: Vec<DependencyDoc>,
@@ -78,59 +77,6 @@ impl ApiDocs {
     }
 }
 
-#[derive(Clone)]
-struct HostDocDeclaration {
-    attrs: Vec<Attribute>,
-    sig: Signature,
-}
-
-struct HostDocDeclarations {
-    items: Vec<HostDocDeclaration>,
-}
-
-impl Parse for HostDocDeclarations {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let mut items = Vec::new();
-        while !input.is_empty() {
-            let attrs = input.call(Attribute::parse_outer)?;
-            let sig: Signature = input.parse()?;
-            input.parse::<Token![;]>()?;
-            items.push(HostDocDeclaration { attrs, sig });
-        }
-        Ok(Self { items })
-    }
-}
-
-/// Normalize host API docs into plain function declarations.
-///
-/// This accepts either:
-/// - A `declare_host_fns! { ... }` block, or
-/// - A sequence of bare `fn ... -> Result<..>;` declarations.
-///
-/// Declarations marked with `#[doc(hidden)]` are omitted.
-pub fn normalize_host_functions(source: &str) -> syn::Result<String> {
-    let declarations = parse_host_declarations(source)?;
-    let source_lines = source.lines().collect::<Vec<_>>();
-    let mut rendered = Vec::new();
-
-    for declaration in declarations {
-        if is_doc_hidden(&declaration.attrs) {
-            continue;
-        }
-
-        let mut item = String::new();
-        for line in doc_comment_lines(&declaration.attrs) {
-            item.push_str("/// ");
-            item.push_str(line.trim());
-            item.push('\n');
-        }
-        item.push_str(&render_signature(&declaration.sig, &source_lines));
-        rendered.push(item.trim_end().to_owned());
-    }
-
-    Ok(rendered.join("\n\n"))
-}
-
 /// Extract a single script-facing API surface from Ruskel output.
 ///
 /// Ruskel renders a root module per crate. This keeps only visible, non-module items from
@@ -175,66 +121,6 @@ pub fn unified_script_surface_from_ruskel(ruskel_output: &str) -> syn::Result<Op
     } else {
         Ok(Some(rendered.join("\n\n")))
     }
-}
-
-fn parse_host_declarations(source: &str) -> syn::Result<Vec<HostDocDeclaration>> {
-    if let Ok(decls) = syn::parse_str::<HostDocDeclarations>(source) {
-        return Ok(decls.items);
-    }
-
-    if let Ok(item_macro) = syn::parse_str::<syn::ItemMacro>(source) {
-        return parse_host_macro(item_macro);
-    }
-
-    let file = syn::parse_file(source)?;
-    for item in file.items {
-        if let syn::Item::Macro(item_macro) = item {
-            if let Ok(decls) = parse_host_macro(item_macro) {
-                return Ok(decls);
-            }
-        }
-    }
-
-    Err(Error::new(
-        Span::call_site(),
-        "host docs must be either bare declarations or a declare_host_fns! block",
-    ))
-}
-
-fn parse_host_macro(item_macro: syn::ItemMacro) -> syn::Result<Vec<HostDocDeclaration>> {
-    let Some(last) = item_macro.mac.path.segments.last() else {
-        return Err(Error::new_spanned(
-            item_macro.mac.path,
-            "host docs macro path cannot be empty",
-        ));
-    };
-    if last.ident != "declare_host_fns" {
-        return Err(Error::new_spanned(
-            item_macro.mac.path,
-            "expected declare_host_fns! macro",
-        ));
-    }
-    Ok(syn::parse2::<HostDocDeclarations>(item_macro.mac.tokens)?.items)
-}
-
-fn doc_comment_lines(attrs: &[Attribute]) -> Vec<String> {
-    let mut lines = Vec::new();
-    for attr in attrs {
-        if !attr.path().is_ident("doc") {
-            continue;
-        }
-        let Meta::NameValue(name_value) = &attr.meta else {
-            continue;
-        };
-        let syn::Expr::Lit(expr_lit) = &name_value.value else {
-            continue;
-        };
-        let syn::Lit::Str(doc) = &expr_lit.lit else {
-            continue;
-        };
-        lines.push(doc.value());
-    }
-    lines
 }
 
 fn is_doc_hidden(attrs: &[Attribute]) -> bool {
@@ -310,19 +196,6 @@ fn use_tree_mentions_ident(tree: &syn::UseTree, ident: &str) -> bool {
 fn item_source(item: &syn::Item, source_lines: &[&str]) -> Option<String> {
     let span = item.span();
     span_source(span, source_lines)
-}
-
-fn render_signature(sig: &Signature, source_lines: &[&str]) -> String {
-    if let Some(source) = span_source(sig.span(), source_lines) {
-        let mut normalized = source.trim().to_owned();
-        if !normalized.ends_with(';') {
-            normalized.push(';');
-        }
-        return normalized;
-    }
-
-    let sig = quote!(#sig).to_string();
-    format!("{sig};")
 }
 
 fn span_source(span: Span, source_lines: &[&str]) -> Option<String> {
@@ -404,30 +277,6 @@ mod tests {
         let rendered = docs.render();
         assert!(rendered.contains("## Script API"));
         assert!(rendered.contains("pub fn helper() -> u32 {};"));
-    }
-
-    #[test]
-    fn normalize_host_functions_strips_macro_wrapper() {
-        let source = r#"grunt_guest::declare_host_fns! {
-    /// Ping.
-    fn ping() -> Result<(), String>;
-}"#;
-        let normalized = normalize_host_functions(source).expect("normalize");
-        assert!(normalized.contains("/// Ping."));
-        assert!(normalized.contains("fn ping"));
-        assert!(!normalized.contains("declare_host_fns"));
-    }
-
-    #[test]
-    fn normalize_host_functions_omits_doc_hidden() {
-        let source = r#"grunt_guest::declare_host_fns! {
-    #[doc(hidden)]
-    fn internal() -> Result<(), String>;
-    fn visible() -> Result<(), String>;
-}"#;
-        let normalized = normalize_host_functions(source).expect("normalize");
-        assert!(!normalized.contains("internal"));
-        assert!(normalized.contains("visible"));
     }
 
     #[test]

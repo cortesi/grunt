@@ -77,11 +77,13 @@ impl HostApi<DemoHostState> for DemoHostApi {
         grunt::register_host_fn!(
             registry,
             "host_name",
+            /// Return a stable host label for this process.
             |_state: &mut DemoHostState| async move { Ok::<String, String>("demo-host".into()) }
         );
         grunt::register_host_fn!(
             registry,
             "next_ticket",
+            /// Allocate the next monotonically increasing ticket id.
             |state: &mut DemoHostState| async move {
                 let next = state.next_ticket;
                 state.next_ticket += 1;
@@ -91,6 +93,7 @@ impl HostApi<DemoHostState> for DemoHostApi {
         grunt::register_host_fn!(
             registry,
             "record_line",
+            /// Persist a formatted event line and return the total number of records.
             |state: &mut DemoHostState, line: String| async move {
                 state.recorded_lines.push(line);
                 let count = u32::try_from(state.recorded_lines.len())
@@ -101,6 +104,8 @@ impl HostApi<DemoHostState> for DemoHostApi {
         grunt::register_host_fn!(
             registry,
             "internal_state_len",
+            #[doc(hidden)]
+            /// Internal debug function not intended for script authors.
             |state: &mut DemoHostState| async move {
                 let count = u32::try_from(state.recorded_lines.len())
                     .map_err(|_| "record count overflow".to_owned())?;
@@ -108,21 +113,6 @@ impl HostApi<DemoHostState> for DemoHostApi {
             }
         );
         Ok(())
-    }
-
-    fn api_docs(&self) -> Option<String> {
-        Some(
-            r#"/// Return a stable host label for this process.
-fn host_name() -> Result<String, String>;
-/// Allocate the next monotonically increasing ticket id.
-fn next_ticket() -> Result<u64, String>;
-/// Persist a formatted event line and return the total number of records.
-fn record_line(line: String) -> Result<u32, String>;
-#[doc(hidden)]
-/// Internal debug function not intended for script authors.
-fn internal_state_len() -> Result<u32, String>;"#
-                .into(),
-        )
     }
 }
 

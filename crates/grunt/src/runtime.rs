@@ -273,23 +273,13 @@ impl<S: Send + Sync + 'static> Grunt<S> {
     /// Generate API documentation for the script environment.
     ///
     /// Returns an [`ApiDocs`] containing:
-    /// - Host function signatures from [`crate::HostApi::api_docs`] if provided.
+    /// - Host function signatures generated from registered host functions.
     /// - Direct script-visible dependency crate names with resolved versions.
     /// - Unified helper/prelude API surface generated via Ruskel.
     pub async fn api_docs(&self) -> Result<crate::apidocs::ApiDocs, GruntError> {
         use crate::apidocs::{ApiDocs, DependencyDoc};
 
-        let host_functions = self
-            .runtime
-            .config
-            .host
-            .api_docs()
-            .as_deref()
-            .map(crate::apidocs::normalize_host_functions)
-            .transpose()
-            .map_err(|err| GruntError::internal(format!("invalid host api_docs(): {err}")))?;
-        let host_functions =
-            host_functions.and_then(|docs| (!docs.trim().is_empty()).then_some(docs));
+        let host_functions = self.runtime.host_registry.render_script_host_docs();
 
         let manifest_path = self
             .runtime
@@ -673,9 +663,8 @@ fn execute(req: Req) -> Result<Res, Err> {
 // - `execute` accepts at most one argument.
 // - Argument, `Ok`, and `Err` types must serialize via serde.
 // - Grunt auto-injects `use prelude::*;`.
-// - Grunt auto-injects `declare_host_fns! { ... }` from HostApi::api_docs(), excluding
-//   declarations marked with `#[doc(hidden)]`.
-// - Add `#[doc(hidden)]` to helper items or host declarations to hide internals from docs."#
+// - Grunt auto-injects `declare_host_fns! { ... }` from registered host functions.
+// - Add `#[doc(hidden)]` to helper items or host registrations to hide internals from docs."#
 }
 
 fn build_host_registry<S: Send + Sync + 'static>(
@@ -686,15 +675,7 @@ fn build_host_registry<S: Send + Sync + 'static>(
         .host
         .register(&mut host_registry)
         .map_err(|err| GruntError::internal(format!("host registration failed: {err}")))?;
-    let auto_host_declarations = config
-        .host
-        .api_docs()
-        .as_deref()
-        .map(crate::apidocs::normalize_host_functions)
-        .transpose()
-        .map_err(|err| GruntError::internal(format!("invalid host api_docs(): {err}")))?
-        .map(|docs| host_signature_lines(&docs))
-        .unwrap_or_default();
+    let auto_host_declarations = host_registry.render_script_host_signatures();
     Ok((host_registry, auto_host_declarations))
 }
 
@@ -728,16 +709,6 @@ fn inject_script_prelude(source: &str, host_declarations: &str) -> String {
 
     out.push_str(source);
     out
-}
-
-fn host_signature_lines(declarations: &str) -> String {
-    declarations
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("///") && !line.starts_with("#["))
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn render_template_script_surface(template_dir: &Path) -> Result<Option<String>, GruntError> {
@@ -825,7 +796,7 @@ fn cleanup_stale_revisions<S: Send + Sync + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::{ScriptId, host_signature_lines, inject_script_prelude};
+    use super::{ScriptId, inject_script_prelude};
 
     #[test]
     fn script_id_formats() {
@@ -866,15 +837,5 @@ mod tests {
         let injected = inject_script_prelude(source, host_decls);
 
         assert_eq!(injected, source);
-    }
-
-    #[test]
-    fn host_signature_lines_removes_docs_and_attributes() {
-        let declarations = "/// ping\nfn ping() -> Result<(), String>;\n\n#[doc(hidden)]\nfn hidden() -> Result<(), String>;";
-        let signatures = host_signature_lines(declarations);
-        assert_eq!(
-            signatures,
-            "fn ping() -> Result<(), String>;\nfn hidden() -> Result<(), String>;"
-        );
     }
 }

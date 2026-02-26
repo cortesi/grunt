@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use syn::{Expr, Lit, Meta};
 use tokio::sync::Mutex;
 
 use crate::codex;
@@ -66,34 +67,61 @@ pub trait HostApi<S>: Send + Sync {
         &self,
         registry: &mut HostRegistry<S>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+}
 
-    /// Documentation for host functions exposed to scripts.
-    ///
-    /// Return a string describing the host functions available to scripts. The recommended
-    /// format is a set of `fn` declarations with optional doc comments:
-    ///
-    /// ```text
-    /// /// Fetch a user by ID. Returns the user or an error message.
-    /// fn get_user(id: u64) -> Result<User, String>;
-    /// ```
-    ///
-    /// A `declare_host_fns! { ... }` wrapper is also accepted and normalized automatically.
-    /// Mark declarations with `#[doc(hidden)]` to keep them out of generated docs when
-    /// wrappers in helper modules should be the only surfaced API.
-    fn api_docs(&self) -> Option<String> {
-        None
+#[derive(Debug, Clone)]
+struct HostFunctionDocArg {
+    name: String,
+    ty: String,
+}
+
+#[derive(Debug, Clone)]
+struct HostFunctionDoc {
+    name: String,
+    args: Vec<HostFunctionDocArg>,
+    ok_type: String,
+    err_type: String,
+    doc_lines: Vec<String>,
+    hidden: bool,
+}
+
+impl HostFunctionDoc {
+    fn signature(&self) -> String {
+        let args = self
+            .args
+            .iter()
+            .map(|arg| format!("{}: {}", arg.name, arg.ty))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "fn {}({args}) -> Result<{}, {}>;",
+            self.name, self.ok_type, self.err_type
+        )
+    }
+
+    fn render_with_docs(&self) -> String {
+        let mut out = String::new();
+        for line in &self.doc_lines {
+            out.push_str("/// ");
+            out.push_str(line.trim());
+            out.push('\n');
+        }
+        out.push_str(&self.signature());
+        out
     }
 }
 
 /// Dynamic host function registry.
 pub struct HostRegistry<S> {
     handlers: HashMap<String, Arc<dyn HostHandler<S>>>,
+    docs: HashMap<String, HostFunctionDoc>,
 }
 
 impl<S> std::fmt::Debug for HostRegistry<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HostRegistry")
             .field("handler_count", &self.handlers.len())
+            .field("doc_count", &self.docs.len())
             .finish()
     }
 }
@@ -102,6 +130,7 @@ impl<S> Default for HostRegistry<S> {
     fn default() -> Self {
         Self {
             handlers: HashMap::new(),
+            docs: HashMap::new(),
         }
     }
 }
@@ -126,11 +155,56 @@ where
         R: serde::Serialize + Send + 'static,
         E: serde::Serialize + Send + 'static,
     {
+        let args = tuple_argument_types::<A>()
+            .into_iter()
+            .enumerate()
+            .map(|(index, ty)| (format!("arg{}", index + 1), ty))
+            .collect::<Vec<_>>();
+        self.register_typed_documented(name, args, Vec::new(), handler);
+    }
+
+    /// Register a typed host handler with script-doc metadata.
+    pub fn register_typed_documented<A, R, E, F>(
+        &mut self,
+        name: impl Into<String>,
+        args: Vec<(String, String)>,
+        attrs: Vec<String>,
+        handler: F,
+    ) where
+        F: Fn(Arc<Mutex<S>>, A) -> Pin<Box<dyn Future<Output = Result<R, E>> + Send + 'static>>
+            + Send
+            + Sync
+            + 'static,
+        A: serde::de::DeserializeOwned + Send + 'static,
+        R: serde::Serialize + Send + 'static,
+        E: serde::Serialize + Send + 'static,
+    {
+        let name = name.into();
         let handler = TypedHandler::<S, F, A, R, E> {
             handler: Arc::new(handler),
             _phantom: PhantomData,
         };
-        self.handlers.insert(name.into(), Arc::new(handler));
+        self.handlers.insert(name.clone(), Arc::new(handler));
+
+        let (doc_lines, hidden) = parse_doc_attrs(&attrs);
+        let args = args
+            .into_iter()
+            .map(|(arg_name, arg_ty)| HostFunctionDocArg {
+                name: arg_name,
+                ty: normalize_type_name(&arg_ty),
+            })
+            .collect::<Vec<_>>();
+        self.docs.insert(
+            name.clone(),
+            HostFunctionDoc {
+                name,
+                args,
+                ok_type: normalize_type_name(std::any::type_name::<R>()),
+                err_type: normalize_type_name(std::any::type_name::<E>()),
+                doc_lines,
+                hidden,
+            },
+        );
     }
 
     /// Dispatch a host call by name.
@@ -156,6 +230,38 @@ where
     pub fn is_empty(&self) -> bool {
         self.handlers.is_empty()
     }
+
+    pub(crate) fn render_script_host_docs(&self) -> Option<String> {
+        let visible = self.visible_host_docs();
+        if visible.is_empty() {
+            return None;
+        }
+        Some(
+            visible
+                .iter()
+                .map(|item| item.render_with_docs())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        )
+    }
+
+    pub(crate) fn render_script_host_signatures(&self) -> String {
+        self.visible_host_docs()
+            .iter()
+            .map(|item| item.signature())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn visible_host_docs(&self) -> Vec<&HostFunctionDoc> {
+        let mut docs = self
+            .docs
+            .values()
+            .filter(|item| !item.hidden)
+            .collect::<Vec<_>>();
+        docs.sort_by(|left, right| left.name.cmp(&right.name));
+        docs
+    }
 }
 
 impl<S: Send + Sync + 'static> HostApi<S> for () {
@@ -167,10 +273,158 @@ impl<S: Send + Sync + 'static> HostApi<S> for () {
     }
 }
 
+fn tuple_argument_types<A>() -> Vec<String> {
+    let raw = std::any::type_name::<A>().trim();
+    if raw == "()" {
+        return Vec::new();
+    }
+    let Some(inner) = raw.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return vec![normalize_type_name(raw)];
+    };
+
+    split_top_level_types(inner)
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .map(|part| normalize_type_name(&part))
+        .collect()
+}
+
+fn split_top_level_types(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut start = 0_usize;
+    let mut angle = 0_u32;
+    let mut paren = 0_u32;
+    let mut bracket = 0_u32;
+    for (index, ch) in input.char_indices() {
+        match ch {
+            '<' => angle += 1,
+            '>' => angle = angle.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            ',' if angle == 0 && paren == 0 && bracket == 0 => {
+                parts.push(input[start..index].trim().to_owned());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail.to_owned());
+    }
+    parts
+}
+
+fn parse_doc_attrs(attrs: &[String]) -> (Vec<String>, bool) {
+    let mut doc_lines = Vec::new();
+    let mut hidden = false;
+
+    for attr in attrs {
+        let Ok(meta) = syn::parse_str::<Meta>(attr) else {
+            continue;
+        };
+        match meta {
+            Meta::NameValue(name_value) if name_value.path.is_ident("doc") => {
+                let Expr::Lit(expr_lit) = name_value.value else {
+                    continue;
+                };
+                let Lit::Str(value) = expr_lit.lit else {
+                    continue;
+                };
+                doc_lines.push(value.value());
+            }
+            Meta::List(list) if list.path.is_ident("doc") => {
+                let _ = list.parse_nested_meta(|nested| {
+                    if nested.path.is_ident("hidden") {
+                        hidden = true;
+                    }
+                    Ok(())
+                });
+            }
+            _ => {}
+        }
+    }
+
+    (doc_lines, hidden)
+}
+
+fn normalize_type_name(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if is_ident_start(ch) {
+            let mut segment = String::new();
+            segment.push(ch);
+            while let Some(next) = chars.peek().copied() {
+                if is_ident_continue(next) {
+                    segment.push(next);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+
+            while chars.peek() == Some(&':') {
+                let mut clone = chars.clone();
+                let _ = clone.next();
+                if clone.next() != Some(':') {
+                    break;
+                }
+                chars.next();
+                chars.next();
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+
+                if let Some(next) = chars.peek().copied() {
+                    if is_ident_start(next) {
+                        segment.clear();
+                        segment.push(next);
+                        chars.next();
+                        while let Some(following) = chars.peek().copied() {
+                            if is_ident_continue(following) {
+                                segment.push(following);
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    } else {
+                        out.push_str(&segment);
+                        out.push_str("::");
+                        break;
+                    }
+                }
+            }
+
+            out.push_str(&segment);
+        } else {
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch == '_' || ch.is_ascii_alphabetic()
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch == '_' || ch.is_ascii_alphanumeric()
+}
+
 /// Register a typed host function handler.
+///
+/// Optional decorators are supported before the handler closure:
+/// - `/// ...` or `#[doc = "..."]` adds script API documentation lines.
+/// - `#[doc(hidden)]` hides the function from script API docs and auto-injected declarations.
 #[macro_export]
 macro_rules! register_host_fn {
-    ($reg:expr, $name:expr, |$state:ident : &mut $state_ty:ty $(, $arg:ident : $arg_ty:ty )*| async move $body:block) => {{
+    ($reg:expr, $name:expr, $(#[$meta:meta])* |$state:ident : &mut $state_ty:ty $(, $arg:ident : $arg_ty:ty )*| async move $body:block) => {{
         let __handler = move |__state: ::std::sync::Arc<::tokio::sync::Mutex<$state_ty>>, __args: ($($arg_ty,)*)|
             -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = _> + Send>>
         {
@@ -181,9 +435,19 @@ macro_rules! register_host_fn {
                 $body
             })
         };
-        $reg.register_typed($name, __handler);
+        let __args = vec![
+            $(
+                (stringify!($arg).to_owned(), stringify!($arg_ty).to_owned())
+            ),*
+        ];
+        let __attrs = vec![
+            $(
+                stringify!($meta).to_owned()
+            ),*
+        ];
+        $reg.register_typed_documented($name, __args, __attrs, __handler);
     }};
-    ($reg:expr, $name:expr, |$state:ident : &mut $state_ty:ty $(, $arg:ident : $arg_ty:ty )*| $body:expr) => {{
+    ($reg:expr, $name:expr, $(#[$meta:meta])* |$state:ident : &mut $state_ty:ty $(, $arg:ident : $arg_ty:ty )*| $body:expr) => {{
         let __handler = move |__state: ::std::sync::Arc<::tokio::sync::Mutex<$state_ty>>, __args: ($($arg_ty,)*)|
             -> ::std::pin::Pin<Box<dyn ::std::future::Future<Output = _> + Send>>
         {
@@ -194,7 +458,17 @@ macro_rules! register_host_fn {
                 $body
             })
         };
-        $reg.register_typed($name, __handler);
+        let __args = vec![
+            $(
+                (stringify!($arg).to_owned(), stringify!($arg_ty).to_owned())
+            ),*
+        ];
+        let __attrs = vec![
+            $(
+                stringify!($meta).to_owned()
+            ),*
+        ];
+        $reg.register_typed_documented($name, __args, __attrs, __handler);
     }};
 }
 
@@ -229,27 +503,26 @@ mod tests {
     }
 
     #[test]
-    fn host_api_docs_default_is_none() {
-        let api: Box<dyn HostApi<()>> = Box::new(());
-        assert!(api.api_docs().is_none());
-    }
+    fn render_script_host_docs_hides_doc_hidden_entries() {
+        let mut registry = HostRegistry::<()>::new();
+        crate::register_host_fn!(
+            registry,
+            "visible",
+            /// Visible docs
+            |_state: &mut ()| async move { Ok::<u64, String>(1) }
+        );
+        crate::register_host_fn!(
+            registry,
+            "hidden",
+            #[doc(hidden)]
+            /// hidden docs
+            |_state: &mut ()| async move { Ok::<u64, String>(1) }
+        );
 
-    struct DocHostApi;
-    impl HostApi<()> for DocHostApi {
-        fn register(
-            &self,
-            _: &mut HostRegistry<()>,
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            Ok(())
-        }
-        fn api_docs(&self) -> Option<String> {
-            Some("grunt_guest::declare_host_fns! { fn ping() -> Result<(), String>; }".into())
-        }
-    }
-
-    #[test]
-    fn host_api_docs_can_be_overridden() {
-        let api: Box<dyn HostApi<()>> = Box::new(DocHostApi);
-        assert!(api.api_docs().is_some());
+        let docs = registry
+            .render_script_host_docs()
+            .expect("visible host docs");
+        assert!(docs.contains("fn visible() -> Result<u64, String>;"));
+        assert!(!docs.contains("fn hidden()"));
     }
 }

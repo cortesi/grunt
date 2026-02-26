@@ -54,13 +54,15 @@ async fn api_docs_includes_host_docs_and_unified_surface() {
     impl HostApi<()> for MyApi {
         fn register(
             &self,
-            _: &mut HostRegistry<()>,
+            registry: &mut HostRegistry<()>,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            grunt::register_host_fn!(
+                registry,
+                "ping",
+                /// Ping the host and return success.
+                |_state: &mut ()| async move { Ok::<(), String>(()) }
+            );
             Ok(())
-        }
-
-        fn api_docs(&self) -> Option<String> {
-            Some("grunt_guest::declare_host_fns! { fn ping() -> Result<(), String>; }".into())
         }
     }
 
