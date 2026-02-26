@@ -110,9 +110,15 @@ pub fn unified_script_surface_from_ruskel(ruskel_output: &str) -> syn::Result<Op
             }
         }
         if let Some(snippet) = item_source(item, &source_lines) {
-            rendered.push(snippet);
+            let snippet = sanitize_script_item_snippet(&snippet);
+            if !snippet.trim().is_empty() {
+                rendered.push(snippet);
+            }
         } else {
-            rendered.push(quote!(#item).to_string());
+            let snippet = sanitize_script_item_snippet(&quote!(#item).to_string());
+            if !snippet.trim().is_empty() {
+                rendered.push(snippet);
+            }
         }
     }
 
@@ -218,6 +224,26 @@ fn span_source(span: Span, source_lines: &[&str]) -> Option<String> {
         .collect::<Vec<_>>()
         .join("\n");
     Some(snippet.trim_end().to_owned())
+}
+
+fn sanitize_script_item_snippet(snippet: &str) -> String {
+    let mut cleaned = Vec::new();
+    let mut skipping_attr = false;
+    for line in snippet.lines() {
+        let trimmed = line.trim_start();
+        if skipping_attr {
+            if trimmed.ends_with(']') {
+                skipping_attr = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("#[") && !trimmed.starts_with("#[doc") {
+            skipping_attr = !trimmed.ends_with(']');
+            continue;
+        }
+        cleaned.push(line);
+    }
+    cleaned.join("\n").trim_end().to_owned()
 }
 
 #[cfg(test)]
@@ -332,5 +358,22 @@ mod tests {
             .expect("some");
         assert!(!unified.contains("hidden_helper"));
         assert!(unified.contains("visible_helper"));
+    }
+
+    #[test]
+    fn unified_script_surface_strips_non_doc_attributes() {
+        let ruskel = r#"pub mod grunt_script {
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    pub struct DemoRequest {
+        pub value: u64,
+    }
+}"#;
+
+        let unified = unified_script_surface_from_ruskel(ruskel)
+            .expect("surface")
+            .expect("some");
+        assert!(unified.contains("pub struct DemoRequest"));
+        assert!(!unified.contains("derive"));
+        assert!(!unified.contains("serde"));
     }
 }

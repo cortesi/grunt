@@ -1,9 +1,6 @@
-/// Structured event shape scripts can use when formatting lines.
-pub struct EventLine {
-    /// Canonical host label.
-    pub label: String,
-    /// Monotonic ticket number.
-    pub ticket: u64,
+/// Normalize host labels into a stable lowercase slug.
+pub fn canonicalize_label(raw: &str) -> String {
+    raw.trim().to_lowercase().replace(' ', "-")
 }
 
 impl EventLine {
@@ -11,11 +8,6 @@ impl EventLine {
     pub fn new(label: String, ticket: u64) -> Self {
         Self { label, ticket }
     }
-}
-
-/// Normalize host labels into a stable lowercase slug.
-pub fn canonicalize_label(raw: &str) -> String {
-    raw.trim().to_lowercase().replace(' ', "-")
 }
 
 #[doc(hidden)]

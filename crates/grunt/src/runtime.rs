@@ -45,6 +45,7 @@ struct RuntimeState<S: Send + Sync + 'static> {
     revision: [u8; 32],
     revision_hex: String,
     auto_host_declarations: String,
+    script_contract: String,
     helper_diagnostic_labels: BTreeMap<String, String>,
     build_target_dir: PathBuf,
     toolchain: ToolchainInfo,
@@ -226,7 +227,8 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             config.cache_ttl,
         )?);
 
-        let (host_registry, auto_host_declarations) = build_host_registry(&config)?;
+        let (host_registry, auto_host_declarations, script_contract) =
+            build_host_registry(&config)?;
         let helper_diagnostic_labels = template::helper_diagnostic_labels(&config.template);
 
         let engine = Arc::new(EngineRuntime::new(&config.root_dir, config.epoch_interval)?);
@@ -238,6 +240,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             revision,
             revision_hex,
             auto_host_declarations,
+            script_contract,
             helper_diagnostic_labels,
             build_target_dir,
             toolchain,
@@ -315,7 +318,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
                 .map_err(|e| GruntError::internal(format!("spawn_blocking failed: {e}")))??;
 
         Ok(ApiDocs {
-            script_contract: script_contract().to_owned(),
+            script_contract: self.runtime.script_contract.clone(),
             host_functions,
             dependencies,
             script_surface,
@@ -646,37 +649,21 @@ fn resolve_template_dependencies(
     Ok(resolved)
 }
 
-fn script_contract() -> &'static str {
-    r#"// Required entrypoint:
-#[main]
-fn execute(req: Req) -> Result<Res, Err> {
-    // ...
-}
-
-// Supported signatures:
-//   fn execute() -> Result<Res, Err>
-//   fn execute(req: Req) -> Result<Res, Err>
-//   fn execute()                      // fire-and-forget
-//
-// Constraints:
-// - Function name must be `execute`.
-// - `execute` accepts at most one argument.
-// - Argument, `Ok`, and `Err` types must serialize via serde.
-// - Grunt auto-injects `use prelude::*;`.
-// - Grunt auto-injects `declare_host_fns! { ... }` from registered host functions.
-// - Add `#[doc(hidden)]` to helper items or host registrations to hide internals from docs."#
-}
-
 fn build_host_registry<S: Send + Sync + 'static>(
     config: &GruntConfig<S>,
-) -> Result<(HostRegistry<S>, String), GruntError> {
+) -> Result<(HostRegistry<S>, String, String), GruntError> {
     let mut host_registry = HostRegistry::new();
     config
         .host
         .register(&mut host_registry)
         .map_err(|err| GruntError::internal(format!("host registration failed: {err}")))?;
+    let script_contract = host_registry.render_script_contract().ok_or_else(|| {
+        GruntError::internal(
+            "host must register script entrypoint contract via HostRegistry::register_script_entrypoint",
+        )
+    })?;
     let auto_host_declarations = host_registry.render_script_host_signatures();
-    Ok((host_registry, auto_host_declarations))
+    Ok((host_registry, auto_host_declarations, script_contract))
 }
 
 fn inject_script_prelude(source: &str, host_declarations: &str) -> String {

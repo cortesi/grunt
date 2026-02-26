@@ -12,6 +12,10 @@ use grunt::{
     TemplateSpec, WasiPolicy,
 };
 
+mod demo_types;
+
+use demo_types::{CallerInfo, DemoRequest, DemoResponse};
+
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Grunt demo CLI")]
 struct Cli {
@@ -67,13 +71,18 @@ impl Default for DemoHostState {
 #[derive(Debug, Default)]
 struct DemoHostApi;
 
-const DEMO_SURFACE_SRC: &str = include_str!("../scripts/demo_surface.rs");
+const DEMO_SCRIPT_API_SRC: &str = concat!(
+    include_str!("demo_types.rs"),
+    "\n\n",
+    include_str!("../scripts/demo_surface.rs")
+);
 
 impl HostApi<DemoHostState> for DemoHostApi {
     fn register(
         &self,
         registry: &mut HostRegistry<DemoHostState>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        registry.register_script_entrypoint_types::<DemoRequest, DemoResponse, String>();
         grunt::register_host_fn!(
             registry,
             "host_name",
@@ -152,7 +161,7 @@ fn demo_config(root_dir: PathBuf, skip_warmup: bool) -> GruntConfig<DemoHostStat
             source: DependencySource::CratesIo,
             features: vec![],
         })
-        .helper("demo_surface", DEMO_SURFACE_SRC)
+        .helper("demo_script_api", DEMO_SCRIPT_API_SRC)
         .build();
     let mut config = GruntConfig::new(root_dir, spec, Box::new(DemoHostApi));
     config.max_concurrent_builds = 2;
@@ -172,13 +181,32 @@ async fn run_script(config: GruntConfig<DemoHostState>, script_file: &Path) -> R
         Err(err) => return Ok(print_error(err)),
     };
 
-    let prepared = compiled.bind::<(), String>();
-    match prepared.execute((), DemoHostState::default()).await {
+    let prepared = compiled.bind::<DemoRequest, DemoResponse>();
+    match prepared
+        .execute(demo_request(), DemoHostState::default())
+        .await
+    {
         Ok(value) => {
-            println!("success: {value}");
+            println!("success: {}", value.line);
+            println!("event: {} ({})", value.event.label, value.event.ticket);
+            println!("records: {}", value.records);
+            if !value.audit.is_empty() {
+                println!("audit: {}", value.audit.join(" | "));
+            }
             Ok(ExitCode::SUCCESS)
         }
         Err(err) => Ok(print_error(err)),
+    }
+}
+
+fn demo_request() -> DemoRequest {
+    DemoRequest {
+        caller: CallerInfo {
+            user_id: 7,
+            display_name: "Example Caller".to_owned(),
+        },
+        message: "demo payload".to_owned(),
+        tags: vec!["smoke".to_owned(), "demo".to_owned()],
     }
 }
 

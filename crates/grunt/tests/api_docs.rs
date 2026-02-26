@@ -56,6 +56,7 @@ async fn api_docs_includes_host_docs_and_unified_surface() {
             &self,
             registry: &mut HostRegistry<()>,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            registry.register_script_entrypoint(None, "()", "String");
             grunt::register_host_fn!(
                 registry,
                 "ping",

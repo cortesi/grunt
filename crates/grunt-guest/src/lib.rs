@@ -2,6 +2,8 @@
 
 pub use grunt_guest_macros::{declare_host_fns, main};
 #[doc(hidden)]
+pub use serde;
+#[doc(hidden)]
 pub use wit_bindgen;
 
 #[doc(hidden)]

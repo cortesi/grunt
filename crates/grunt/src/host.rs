@@ -85,6 +85,40 @@ struct HostFunctionDoc {
     hidden: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ScriptEntrypointDoc {
+    input: Option<String>,
+    output: String,
+    error: String,
+}
+
+impl ScriptEntrypointDoc {
+    fn render_contract(&self) -> String {
+        let signature = match &self.input {
+            Some(input_type) => format!(
+                "#[main]\nfn execute(input: {input_type}) -> Result<{}, {}> {{",
+                self.output, self.error
+            ),
+            None => format!(
+                "#[main]\nfn execute() -> Result<{}, {}> {{",
+                self.output, self.error
+            ),
+        };
+
+        format!(
+            r#"// Required entrypoint:
+{signature}
+    // ...
+}}
+//
+// Rules:
+// - Function name must be `execute`.
+// - Signature must match this contract exactly.
+// - Any custom execute input/output/error types must be exported by `use prelude::*;`."#
+        )
+    }
+}
+
 impl HostFunctionDoc {
     fn signature(&self) -> String {
         let args = self
@@ -115,6 +149,7 @@ impl HostFunctionDoc {
 pub struct HostRegistry<S> {
     handlers: HashMap<String, Arc<dyn HostHandler<S>>>,
     docs: HashMap<String, HostFunctionDoc>,
+    script_entrypoint: Option<ScriptEntrypointDoc>,
 }
 
 impl<S> std::fmt::Debug for HostRegistry<S> {
@@ -122,6 +157,7 @@ impl<S> std::fmt::Debug for HostRegistry<S> {
         f.debug_struct("HostRegistry")
             .field("handler_count", &self.handlers.len())
             .field("doc_count", &self.docs.len())
+            .field("has_script_entrypoint", &self.script_entrypoint.is_some())
             .finish()
     }
 }
@@ -131,6 +167,7 @@ impl<S> Default for HostRegistry<S> {
         Self {
             handlers: HashMap::new(),
             docs: HashMap::new(),
+            script_entrypoint: None,
         }
     }
 }
@@ -207,6 +244,48 @@ where
         );
     }
 
+    /// Register the `execute` function contract using script-facing type names.
+    ///
+    /// Any custom type names used here must be exported by the integrator prelude so
+    /// scripts can resolve them through `use prelude::*;`.
+    pub fn register_script_entrypoint(
+        &mut self,
+        input_type: Option<&str>,
+        output_type: &str,
+        error_type: &str,
+    ) {
+        let normalize_name = |value: &str| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return "()".to_owned();
+            }
+            trimmed.to_owned()
+        };
+        self.script_entrypoint = Some(ScriptEntrypointDoc {
+            input: input_type.map(normalize_name),
+            output: normalize_name(output_type),
+            error: normalize_name(error_type),
+        });
+    }
+
+    /// Register the `execute` function contract from Rust type parameters.
+    ///
+    /// This avoids drift between host-side request/response/error types and the
+    /// rendered script contract in API docs.
+    pub fn register_script_entrypoint_types<Req, Res, Err>(&mut self)
+    where
+        Req: 'static,
+        Res: 'static,
+        Err: 'static,
+    {
+        let input = normalize_type_name(std::any::type_name::<Req>());
+        self.script_entrypoint = Some(ScriptEntrypointDoc {
+            input: (input != "()").then_some(input),
+            output: normalize_type_name(std::any::type_name::<Res>()),
+            error: normalize_type_name(std::any::type_name::<Err>()),
+        });
+    }
+
     /// Dispatch a host call by name.
     pub(crate) async fn dispatch(
         &self,
@@ -253,6 +332,12 @@ where
             .join("\n")
     }
 
+    pub(crate) fn render_script_contract(&self) -> Option<String> {
+        self.script_entrypoint
+            .as_ref()
+            .map(ScriptEntrypointDoc::render_contract)
+    }
+
     fn visible_host_docs(&self) -> Vec<&HostFunctionDoc> {
         let mut docs = self
             .docs
@@ -267,8 +352,9 @@ where
 impl<S: Send + Sync + 'static> HostApi<S> for () {
     fn register(
         &self,
-        _: &mut HostRegistry<S>,
+        registry: &mut HostRegistry<S>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        registry.register_script_entrypoint(None, "()", "String");
         Ok(())
     }
 }
@@ -505,6 +591,7 @@ mod tests {
     #[test]
     fn render_script_host_docs_hides_doc_hidden_entries() {
         let mut registry = HostRegistry::<()>::new();
+        registry.register_script_entrypoint(None, "u64", "String");
         crate::register_host_fn!(
             registry,
             "visible",
@@ -524,5 +611,20 @@ mod tests {
             .expect("visible host docs");
         assert!(docs.contains("fn visible() -> Result<u64, String>;"));
         assert!(!docs.contains("fn hidden()"));
+    }
+
+    #[test]
+    fn render_script_contract_uses_registered_types() {
+        struct RunRequest;
+        struct RunResponse;
+        struct RunError;
+
+        let mut registry = HostRegistry::<()>::new();
+        registry.register_script_entrypoint_types::<RunRequest, RunResponse, RunError>();
+        let contract = registry.render_script_contract().expect("contract");
+        assert!(
+            contract.contains("fn execute(input: RunRequest) -> Result<RunResponse, RunError>")
+        );
+        assert!(contract.contains("custom execute input/output/error types"));
     }
 }

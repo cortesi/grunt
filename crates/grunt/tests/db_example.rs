@@ -49,6 +49,11 @@ impl HostApi<DbState> for DbHostApi {
         &self,
         registry: &mut HostRegistry<DbState>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        registry.register_script_entrypoint(
+            Some("UpdateUserRequest"),
+            "UpdateUserResponse",
+            "DbError",
+        );
         grunt::register_host_fn!(
             registry,
             "fetch_user",

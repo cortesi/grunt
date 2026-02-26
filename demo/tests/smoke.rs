@@ -44,9 +44,19 @@ fn run_success_script() {
     let root = test_root("success");
     let (ok, output) = run_demo(&root, &["run", "demo/examples/success.rs"]);
     assert!(ok, "output:\n{output}");
-    assert!(output.contains("success"), "output:\n{output}");
-    assert!(output.contains("demo-host::ticket-"), "output:\n{output}");
-    assert!(output.contains("(records=1)"), "output:\n{output}");
+    assert!(
+        output.contains("success: demo-host-example-caller::ticket-"),
+        "output:\n{output}"
+    );
+    assert!(
+        output.contains("event: demo-host-example-caller"),
+        "output:\n{output}"
+    );
+    assert!(output.contains("records: 1"), "output:\n{output}");
+    assert!(
+        output.contains("audit: caller_id=7 | tags=smoke,demo"),
+        "output:\n{output}"
+    );
 }
 
 #[test]
@@ -89,12 +99,32 @@ fn api_docs_hides_doc_hidden_items() {
     let root = test_root("api_docs");
     let (ok, output) = run_demo(&root, &["api-docs"]);
     assert!(ok, "output:\n{output}");
+    assert!(
+        output.contains("fn execute(input: DemoRequest) -> Result<DemoResponse, String>"),
+        "output:\n{output}"
+    );
     assert!(output.contains("## Script API"), "output:\n{output}");
     assert!(output.contains("fn host_name()"), "output:\n{output}");
     assert!(output.contains("fn next_ticket()"), "output:\n{output}");
     assert!(output.contains("fn record_line("), "output:\n{output}");
+    assert!(
+        output.contains("pub struct CallerInfo"),
+        "output:\n{output}"
+    );
+    assert!(
+        output.contains("pub struct DemoRequest"),
+        "output:\n{output}"
+    );
+    assert!(
+        output.contains("pub struct DemoResponse"),
+        "output:\n{output}"
+    );
     assert!(output.contains("pub struct EventLine"), "output:\n{output}");
     assert!(output.contains("pub fn format_event"), "output:\n{output}");
+    assert!(!output.contains("grunt_guest::serde"), "output:\n{output}");
+    assert!(!output.contains("Serialize"), "output:\n{output}");
+    assert!(!output.contains("Deserialize"), "output:\n{output}");
+    assert!(!output.contains("`serde`"), "output:\n{output}");
     assert!(
         !output.contains("pub fn format_ticket"),
         "output:\n{output}"

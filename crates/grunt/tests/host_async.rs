@@ -19,6 +19,7 @@ impl HostApi<HostState> for AsyncHostApi {
         &self,
         registry: &mut HostRegistry<HostState>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        registry.register_script_entrypoint(None, "u32", "String");
         grunt::register_host_fn!(
             registry,
             "fetch_value",
