@@ -181,7 +181,10 @@ where
         Self::default()
     }
 
-    /// Register a typed host handler.
+    /// Macro plumbing for [`register_host_fn!`](crate::register_host_fn).
+    ///
+    /// Prefer [`register_host_fn!`](crate::register_host_fn) for host registration.
+    #[doc(hidden)]
     pub fn register_typed<A, R, E, F>(&mut self, name: impl Into<String>, handler: F)
     where
         F: Fn(Arc<Mutex<S>>, A) -> Pin<Box<dyn Future<Output = Result<R, E>> + Send + 'static>>
@@ -200,7 +203,10 @@ where
         self.register_typed_documented(name, args, Vec::new(), handler);
     }
 
-    /// Register a typed host handler with script-doc metadata.
+    /// Macro plumbing for [`register_host_fn!`](crate::register_host_fn).
+    ///
+    /// Prefer [`register_host_fn!`](crate::register_host_fn) for host registration.
+    #[doc(hidden)]
     pub fn register_typed_documented<A, R, E, F>(
         &mut self,
         name: impl Into<String>,

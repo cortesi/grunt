@@ -43,14 +43,18 @@ pub struct Config<S> {
 }
 
 impl<S: Send + Sync + 'static> Config<S> {
+    /// Create a builder with required fields.
+    pub fn builder(
+        root_dir: PathBuf,
+        template: TemplateSpec,
+        host: Box<dyn HostApi<S>>,
+    ) -> ConfigBuilder<S> {
+        ConfigBuilder::new(root_dir, template, host)
+    }
+
     /// Create a configuration with required fields and spec defaults.
     pub fn new(root_dir: PathBuf, template: TemplateSpec, host: Box<dyn HostApi<S>>) -> Self {
-        Self {
-            root_dir,
-            template,
-            host,
-            ..Self::default()
-        }
+        Self::builder(root_dir, template, host).build()
     }
 }
 
@@ -77,12 +81,183 @@ impl<S: Send + Sync + 'static> Default for Config<S> {
     }
 }
 
+/// Builder for [`Config`].
+pub struct ConfigBuilder<S> {
+    root_dir: PathBuf,
+    template: TemplateSpec,
+    host: Box<dyn HostApi<S>>,
+    max_concurrent_builds: Option<usize>,
+    workspace_mode: Option<WorkspaceMode>,
+    wasi_policy: Option<WasiPolicy>,
+    execution_timeout: Option<Duration>,
+    max_memory_bytes: Option<usize>,
+    max_table_elements: Option<u32>,
+    cache_max_bytes: Option<u64>,
+    wasmtime_cache_max_bytes: Option<u64>,
+    cache_ttl: Option<Duration>,
+    cache_ttl_overridden: bool,
+    max_component_cache_entries: Option<usize>,
+    epoch_interval: Option<Duration>,
+    gc_interval: Option<Duration>,
+    skip_warmup: Option<bool>,
+}
+
+impl<S> ConfigBuilder<S> {
+    /// Create a builder with required fields.
+    pub fn new(root_dir: PathBuf, template: TemplateSpec, host: Box<dyn HostApi<S>>) -> Self {
+        Self {
+            root_dir,
+            template,
+            host,
+            max_concurrent_builds: None,
+            workspace_mode: None,
+            wasi_policy: None,
+            execution_timeout: None,
+            max_memory_bytes: None,
+            max_table_elements: None,
+            cache_max_bytes: None,
+            wasmtime_cache_max_bytes: None,
+            cache_ttl: None,
+            cache_ttl_overridden: false,
+            max_component_cache_entries: None,
+            epoch_interval: None,
+            gc_interval: None,
+            skip_warmup: None,
+        }
+    }
+
+    /// Override maximum concurrent build jobs.
+    pub fn with_max_concurrent_builds(mut self, value: usize) -> Self {
+        self.max_concurrent_builds = Some(value);
+        self
+    }
+
+    /// Override workspace isolation mode.
+    pub fn with_workspace_mode(mut self, value: WorkspaceMode) -> Self {
+        self.workspace_mode = Some(value);
+        self
+    }
+
+    /// Override WASI capability policy.
+    pub fn with_wasi_policy(mut self, value: WasiPolicy) -> Self {
+        self.wasi_policy = Some(value);
+        self
+    }
+
+    /// Override default execution timeout.
+    pub fn with_execution_timeout(mut self, value: Duration) -> Self {
+        self.execution_timeout = Some(value);
+        self
+    }
+
+    /// Override maximum guest memory per execution.
+    pub fn with_max_memory_bytes(mut self, value: usize) -> Self {
+        self.max_memory_bytes = Some(value);
+        self
+    }
+
+    /// Override maximum table elements per execution.
+    pub fn with_max_table_elements(mut self, value: u32) -> Self {
+        self.max_table_elements = Some(value);
+        self
+    }
+
+    /// Override maximum on-disk artifact cache size in bytes.
+    pub fn with_cache_max_bytes(mut self, value: u64) -> Self {
+        self.cache_max_bytes = Some(value);
+        self
+    }
+
+    /// Override Wasmtime serialized module cache soft limit in bytes.
+    pub fn with_wasmtime_cache_max_bytes(mut self, value: u64) -> Self {
+        self.wasmtime_cache_max_bytes = Some(value);
+        self
+    }
+
+    /// Override artifact cache TTL.
+    pub fn with_cache_ttl(mut self, value: Option<Duration>) -> Self {
+        self.cache_ttl = value;
+        self.cache_ttl_overridden = true;
+        self
+    }
+
+    /// Override maximum in-memory component cache entries.
+    pub fn with_max_component_cache_entries(mut self, value: usize) -> Self {
+        self.max_component_cache_entries = Some(value);
+        self
+    }
+
+    /// Override epoch tick interval.
+    pub fn with_epoch_interval(mut self, value: Duration) -> Self {
+        self.epoch_interval = Some(value);
+        self
+    }
+
+    /// Override background GC interval.
+    pub fn with_gc_interval(mut self, value: Duration) -> Self {
+        self.gc_interval = Some(value);
+        self
+    }
+
+    /// Enable or disable startup warmup compile.
+    pub fn with_skip_warmup(mut self, value: bool) -> Self {
+        self.skip_warmup = Some(value);
+        self
+    }
+}
+
+impl<S: Send + Sync + 'static> ConfigBuilder<S> {
+    /// Build a [`Config`] using defaults for fields not explicitly overridden.
+    pub fn build(self) -> Config<S> {
+        let defaults = Config::<S>::default();
+        Config {
+            root_dir: self.root_dir,
+            max_concurrent_builds: self
+                .max_concurrent_builds
+                .unwrap_or(defaults.max_concurrent_builds),
+            workspace_mode: self.workspace_mode.unwrap_or(defaults.workspace_mode),
+            template: self.template,
+            wasi_policy: self.wasi_policy.unwrap_or(defaults.wasi_policy),
+            host: self.host,
+            execution_timeout: self.execution_timeout.unwrap_or(defaults.execution_timeout),
+            max_memory_bytes: self.max_memory_bytes.unwrap_or(defaults.max_memory_bytes),
+            max_table_elements: self
+                .max_table_elements
+                .unwrap_or(defaults.max_table_elements),
+            cache_max_bytes: self.cache_max_bytes.unwrap_or(defaults.cache_max_bytes),
+            wasmtime_cache_max_bytes: self
+                .wasmtime_cache_max_bytes
+                .unwrap_or(defaults.wasmtime_cache_max_bytes),
+            cache_ttl: if self.cache_ttl_overridden {
+                self.cache_ttl
+            } else {
+                defaults.cache_ttl
+            },
+            max_component_cache_entries: self
+                .max_component_cache_entries
+                .unwrap_or(defaults.max_component_cache_entries),
+            epoch_interval: self.epoch_interval.unwrap_or(defaults.epoch_interval),
+            gc_interval: self.gc_interval.unwrap_or(defaults.gc_interval),
+            skip_warmup: self.skip_warmup.unwrap_or(defaults.skip_warmup),
+        }
+    }
+}
+
 /// Workspace source isolation mode.
+///
+/// Use [`WorkspaceMode::FixedPool`] when you want true concurrent script builds and can pay
+/// additional disk usage for isolated workspace copies. Use [`WorkspaceMode::SharedSource`] when
+/// minimizing disk footprint is more important than build concurrency.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum WorkspaceMode {
-    /// Single source tree with a lock.
+    /// Single shared workspace with lock-based build serialization.
+    ///
+    /// This minimizes disk usage but serializes compile work regardless of
+    /// [`Config::max_concurrent_builds`].
     SharedSource,
-    /// Fixed pool of isolated copies.
+    /// Fixed-size pool of isolated workspace copies.
+    ///
+    /// This enables parallel builds up to [`Config::max_concurrent_builds`] with higher disk usage.
     FixedPool,
 }
 
@@ -339,5 +514,38 @@ mod tests {
         assert_eq!(template.helpers[0].label, "demo_surface");
         assert_eq!(template.helpers[0].source, "pub fn helper() {}");
         assert!(!template.compile_policy.forbid_unsafe);
+    }
+
+    #[test]
+    fn config_builder_applies_overrides() {
+        let cfg = Config::<()>::builder(PathBuf::from("."), TemplateSpec::default(), Box::new(()))
+            .with_max_concurrent_builds(9)
+            .with_workspace_mode(WorkspaceMode::SharedSource)
+            .with_wasi_policy(WasiPolicy::deny_all().with_env("A", "B"))
+            .with_execution_timeout(Duration::from_secs(7))
+            .with_max_memory_bytes(10 * 1024 * 1024)
+            .with_max_table_elements(42)
+            .with_cache_max_bytes(1234)
+            .with_wasmtime_cache_max_bytes(5678)
+            .with_cache_ttl(Some(Duration::from_secs(11)))
+            .with_max_component_cache_entries(77)
+            .with_epoch_interval(Duration::from_millis(2))
+            .with_gc_interval(Duration::from_secs(3))
+            .with_skip_warmup(true)
+            .build();
+
+        assert_eq!(cfg.max_concurrent_builds, 9);
+        assert_eq!(cfg.workspace_mode, WorkspaceMode::SharedSource);
+        assert_eq!(cfg.wasi_policy.env().get("A"), Some(&"B".to_owned()));
+        assert_eq!(cfg.execution_timeout, Duration::from_secs(7));
+        assert_eq!(cfg.max_memory_bytes, 10 * 1024 * 1024);
+        assert_eq!(cfg.max_table_elements, 42);
+        assert_eq!(cfg.cache_max_bytes, 1234);
+        assert_eq!(cfg.wasmtime_cache_max_bytes, 5678);
+        assert_eq!(cfg.cache_ttl, Some(Duration::from_secs(11)));
+        assert_eq!(cfg.max_component_cache_entries, 77);
+        assert_eq!(cfg.epoch_interval, Duration::from_millis(2));
+        assert_eq!(cfg.gc_interval, Duration::from_secs(3));
+        assert!(cfg.skip_warmup);
     }
 }

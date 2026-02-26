@@ -142,12 +142,12 @@ fn demo_config(root_dir: PathBuf, skip_warmup: bool) -> grunt::Config<DemoHostSt
         })
         .helper("demo_script_api", DEMO_SCRIPT_API_SRC)
         .build();
-    let mut config = grunt::Config::new(root_dir, spec, Box::new(DemoHostApi));
-    config.max_concurrent_builds = 2;
-    config.execution_timeout = Duration::from_secs(5);
-    config.skip_warmup = skip_warmup;
-    config.wasi_policy = WasiPolicy::deny_all();
-    config
+    grunt::Config::builder(root_dir, spec, Box::new(DemoHostApi))
+        .with_max_concurrent_builds(2)
+        .with_execution_timeout(Duration::from_secs(5))
+        .with_skip_warmup(skip_warmup)
+        .with_wasi_policy(WasiPolicy::deny_all())
+        .build()
 }
 
 async fn run_script(config: grunt::Config<DemoHostState>, script_file: &Path) -> Result<ExitCode> {
@@ -225,15 +225,19 @@ async fn reset_cache(config: grunt::Config<DemoHostState>) -> Result<ExitCode> {
 
 async fn cache_info(config: grunt::Config<DemoHostState>) -> Result<ExitCode> {
     let grunt = Grunt::new(config).await?;
-    let (count, bytes) = grunt.cache_stats()?;
-    println!("artifacts: {count}");
-    println!("bytes: {bytes} ({})", format_bytes(bytes));
+    let stats = grunt.cache_stats()?;
+    println!("artifacts: {}", stats.artifacts);
+    println!(
+        "bytes: {} ({})",
+        stats.total_bytes,
+        format_bytes(stats.total_bytes)
+    );
     Ok(ExitCode::SUCCESS)
 }
 
 async fn stats_cmd(config: grunt::Config<DemoHostState>) -> Result<ExitCode> {
     let grunt = Grunt::new(config).await?;
-    let (_, total_bytes) = grunt.cache_stats()?;
+    let total_bytes = grunt.cache_stats()?.total_bytes;
     let entries = grunt.cache_entry_stats()?;
 
     println!("cache_bytes: {total_bytes} ({})", format_bytes(total_bytes));

@@ -94,7 +94,7 @@ fn execute() -> Result<u32, String> {
 "#,
     );
     let first = grunt.prepare(source.clone()).await.expect("first prepare");
-    let script_hex = first.id.to_hex();
+    let script_hex = first.id.to_string();
     let artifact_path = root
         .path()
         .join("cache/artifacts")

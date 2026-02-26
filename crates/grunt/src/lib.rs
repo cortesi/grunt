@@ -11,15 +11,17 @@ pub(crate) mod vault;
 
 pub use apidocs::{ApiDocs, DependencyDoc};
 pub use config::{
-    CompilePolicy, Config, Dependency, DependencySource, ExecuteLimits, TemplateHelper,
-    TemplateSpec, TemplateSpecBuilder, WasiPolicy, WorkspaceMode,
+    CompilePolicy, Config, ConfigBuilder, Dependency, DependencySource, ExecuteLimits,
+    TemplateHelper, TemplateSpec, WasiPolicy, WorkspaceMode,
 };
 pub use error::{
     CodeFrame, CompileReport, DecodeError, Diagnostic, DiagnosticLevel, DiagnosticSpan,
     DiagnosticSummary, Error, ErrorDisposition, RawOutput, ToolchainInfo,
 };
 pub use host::{HostApi, HostRegistry};
-pub use runtime::{CacheEntryStat, CheckReport, CompiledScript, Grunt, PreparedScript, ScriptId};
+pub use runtime::{
+    CacheEntryStat, CacheStats, CheckReport, CompiledScript, Grunt, PreparedScript, ScriptId,
+};
 
 #[cfg(test)]
 mod tests {

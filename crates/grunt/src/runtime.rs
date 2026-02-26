@@ -75,24 +75,28 @@ impl ScriptId {
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
-
-    /// Lowercase hex string.
-    pub fn to_hex(&self) -> String {
-        hex::encode(self.0)
-    }
 }
 
 impl Display for ScriptId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_hex())
+        f.write_str(&hex::encode(self.0))
     }
 }
 
 impl Debug for ScriptId {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let hex = self.to_hex();
+        let hex = hex::encode(self.0);
         write!(f, "{}", &hex[..8])
     }
+}
+
+/// Aggregate on-disk artifact cache statistics.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct CacheStats {
+    /// Number of artifacts in cache.
+    pub artifacts: u64,
+    /// Sum of artifact sizes in bytes.
+    pub total_bytes: u64,
 }
 
 /// Cache entry metadata for a compiled script artifact.
@@ -287,9 +291,13 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         Ok(grunt)
     }
 
-    /// Return `(artifact_count, total_bytes)` for the on-disk artifact cache.
-    pub fn cache_stats(&self) -> Result<(u64, u64), Error> {
-        self.runtime.cache.stats()
+    /// Return aggregate stats for the on-disk artifact cache.
+    pub fn cache_stats(&self) -> Result<CacheStats, Error> {
+        let (artifacts, total_bytes) = self.runtime.cache.stats()?;
+        Ok(CacheStats {
+            artifacts,
+            total_bytes,
+        })
     }
 
     /// Return per-entry size information for the on-disk artifact cache.
@@ -315,7 +323,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
 
     /// Generate API documentation for the script environment.
     ///
-    /// Returns an [`ApiDocs`] containing:
+    /// Returns an [`ApiDocs`](crate::ApiDocs) containing:
     /// - Host function signatures generated from registered host functions.
     /// - Direct script-visible dependency crate names with resolved versions.
     /// - Unified helper/prelude API surface generated via Ruskel.

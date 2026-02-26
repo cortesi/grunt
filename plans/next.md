@@ -1,212 +1,131 @@
-# Grunt API Cleanup and Ergonomics
+# Grunt API Cleanup and Ergonomics (Validated)
 
-Grunt's public API is in good shape conceptually but carries several rough edges from evolving internal machinery
-being exposed through the public surface. This plan works through those in order of risk: low-risk removals first,
-safe structural improvements next, and more invasive ergonomic changes last.
-
----
-
-## 1. Stage One: Seal internal registration API
-
-The `HostRegistry` exposes two methods that are exclusively called by the `register_host_fn!` macro. Making them
-public was a mistake — they have machine-generated argument shapes that no hand-written code should use.
-
-**Rationale.** `register_typed_documented` takes `args: Vec<(String, String)>` (macro-stringified argument names
-and type names) and `attrs: Vec<String>` (macro-stringified `#[meta]` tokens). These contracts exist only so the
-macro can forward compile-time token strings at runtime. Exposing them invites misuse and commits the library to
-keeping these opaque string formats stable. `register_typed` is only ever called from `register_typed_documented`
-and auto-generates placeholder arg names; it has no legitimate public use either. Sealing both methods shrinks
-the public surface and removes an entire class of accidental coupling without changing any observable behaviour.
-
-1. [ ] In `crates/grunt/src/host.rs`, change `pub fn register_typed` to `pub(crate) fn register_typed`.
-2. [ ] In `crates/grunt/src/host.rs`, change `pub fn register_typed_documented` to
-       `pub(crate) fn register_typed_documented`.
-3. [ ] Verify `crates/grunt/src/lib.rs` does not re-export either method (it doesn't — they're methods, not
-       items — but confirm no doc tests reference them).
-4. [ ] Run `cargo check --workspace` and `cargo test --workspace` to confirm nothing breaks.
+This document is a validated execution plan. Each stage was re-checked against the current
+repository before inclusion. Invalid recommendations from earlier drafts were removed or replaced
+with technically safe equivalents.
 
 ---
 
-## 2. Stage Two: Remove redundant `TemplateSpecBuilder` re-export
+## 1. Stage One: Limit exposure of macro-plumbing registration APIs
 
-`TemplateSpecBuilder` is re-exported from `crates/grunt/src/lib.rs` alongside `TemplateSpec`. But it is only
-ever obtained through `TemplateSpec::builder()` — no consumer names the type directly, and there is no reason
-they should.
+`HostRegistry::register_typed` and `HostRegistry::register_typed_documented` are used by the
+exported `register_host_fn!` macro. Because macro expansion happens in downstream crates, these
+methods cannot simply be changed to `pub(crate)` without breaking consumers.
 
-**Rationale.** Exporting a builder type at crate root when users always receive it through a factory method
-creates a dual-path naming problem: the type is simultaneously `grunt::TemplateSpecBuilder` and "the thing
-returned by `TemplateSpec::builder()`". This adds noise to the rustdoc index, can cause confusion in error
-messages, and (in general) violates the single-export-path principle. The factory method stays; only the
-top-level re-export is removed. Users who import the type by name will be broken, but since the only way to
-*construct* one is through the factory, this change has zero practical impact on any sane usage pattern.
+The safe cleanup is to keep visibility required for macro expansion while reducing accidental
+manual use through docs and discoverability.
 
-1. [ ] Remove `TemplateSpecBuilder` from the `pub use config::{...}` list in `crates/grunt/src/lib.rs`.
-2. [ ] Change `pub struct TemplateSpecBuilder` in `crates/grunt/src/config.rs` to `pub(crate) struct
-       TemplateSpecBuilder` — and update `TemplateSpec::builder()` return type accordingly.
-3. [ ] Confirm `cargo doc` renders `TemplateSpec::builder()` with a return type that resolves without a
-       direct import of the builder type.
-4. [ ] Run `cargo check --workspace` and `cargo test --workspace`.
+1. [x] In `crates/grunt/src/host.rs`, add `#[doc(hidden)]` to
+       `register_typed` and `register_typed_documented`.
+2. [x] Add explicit rustdoc text on both methods marking them as macro plumbing and directing users
+       to `register_host_fn!`.
+3. [x] Keep method signatures unchanged in this stage to avoid downstream breakage.
+4. [x] Validate macro callers still compile in `demo/src/main.rs` and integration tests.
+5. [x] Run `cargo check --workspace` and `cargo test --workspace`.
 
 ---
 
-## 3. Stage Three: Remove `ScriptId::to_hex()` in favour of `Display`
+## 2. Stage Two: Remove redundant `TemplateSpecBuilder` root re-export
 
-`ScriptId` implements `Display` as a lowercase hex string. `to_hex()` returns exactly the same string. The
-method is redundant.
+The crate root currently re-exports `TemplateSpecBuilder`, but normal usage is
+`TemplateSpec::builder()`. Removing the root re-export keeps the builder discoverable through
+`TemplateSpec` while reducing top-level API noise.
 
-**Rationale.** Having two ways to get the same string is a small API wart but it matters: it forces callers to
-decide which API surface to use, makes docs harder to scan, and violates the "one obvious way" principle. The
-`Display` impl is the canonical Rust idiom; `to_hex()` pre-dates it or was added without noticing the overlap.
-The fix is a one-line deletion with a trivial migration: any `id.to_hex()` call becomes `id.to_string()` or
-`format!("{id}")`. Because `ScriptId` is in the public API, check all call sites inside the crate and in the
-demo before removing.
+Important validation constraint: do not change `TemplateSpecBuilder` to `pub(crate)` while
+`TemplateSpec::builder()` is public, because that creates a private-interface warning path.
 
-1. [ ] Search for all `to_hex()` call sites: `crates/grunt/src/runtime.rs`,
-       `crates/grunt/src/forge/cache.rs`, `demo/src/main.rs`, tests.
-2. [ ] Replace each `id.to_hex()` / `script_id.to_hex()` call with `format!("{id}")` or `.to_string()`.
-3. [ ] Delete `pub fn to_hex(&self) -> String` from `ScriptId` in `crates/grunt/src/runtime.rs`.
-4. [ ] Keep `pub fn as_bytes(&self) -> &[u8; 32]` — that has no `Display` equivalent.
-5. [ ] Run `cargo check --workspace` and `cargo test --workspace`.
+1. [x] Remove `TemplateSpecBuilder` from `pub use config::{...}` in `crates/grunt/src/lib.rs`.
+2. [x] Keep `TemplateSpecBuilder` public in `crates/grunt/src/config.rs` for now.
+3. [x] Ensure all existing builder call chains compile without importing the builder type directly.
+4. [x] Run `cargo check --workspace` and `cargo test --workspace`.
 
 ---
 
-## 4. Stage Four: Replace `cache_stats()` tuple with a `CacheStats` struct
+## 3. Stage Three: Remove `ScriptId::to_hex()` in favor of `Display`
 
-`Grunt::cache_stats()` returns `Result<(u64, u64), Error>`. The tuple has no self-documenting field names; the
-caller has to remember that the first element is artifact count and the second is total bytes.
+`ScriptId` already implements `Display` as lowercase hex. `to_hex()` duplicates that behavior.
 
-**Rationale.** Unnamed tuples in public APIs are a documentation failure. The caller in the demo writes
-`let (count, bytes) = grunt.cache_stats()?` which works but relies on the reader knowing the ordering. A small
-struct fixes this for free and does not change the data model. As a bonus, `CacheStats` can absorb
-`CacheEntryStat` logic: the two cache methods together give a full picture, and having both count/bytes as a
-tuple alongside a separate `cache_entry_stats()` is inconsistent. This stage adds the struct; a future stage
-can consider merging the two methods.
-
-1. [ ] Add `pub struct CacheStats { pub artifacts: u64, pub total_bytes: u64 }` to
-       `crates/grunt/src/runtime.rs` (near `CacheEntryStat`).
-2. [ ] Re-export `CacheStats` from `crates/grunt/src/lib.rs`.
-3. [ ] Change `Grunt::cache_stats()` return type from `Result<(u64, u64), Error>` to
-       `Result<CacheStats, Error>`.
-4. [ ] Update the implementation in `runtime.rs` to construct `CacheStats { artifacts, total_bytes }`.
-5. [ ] Update all call sites: `demo/src/main.rs` (`stats_cmd`, `cache_info`).
-6. [ ] Run `cargo check --workspace` and `cargo test --workspace`.
+1. [x] Replace internal call sites of `ScriptId::to_hex()` with `to_string()` or `format!("{id}")`.
+2. [x] Update `Display`/`Debug` impl internals in `crates/grunt/src/runtime.rs` to avoid
+       `to_hex()`.
+3. [x] Delete `pub fn to_hex(&self) -> String` from `ScriptId`.
+4. [x] Keep `as_bytes()` unchanged.
+5. [x] Run `cargo check --workspace` and `cargo test --workspace`.
 
 ---
 
-## 5. Stage Five: Add `WorkspaceMode` documentation explaining trade-offs
+## 4. Stage Four: Replace `cache_stats()` tuple with `CacheStats`
 
-`WorkspaceMode` has two variants with one-line doc comments that describe *what* they are but not *when to
-use them*. This is pure documentation debt that costs users time and understanding.
+`Result<(u64, u64), Error>` is ambiguous in public APIs. A named struct is clearer and easier to
+extend.
 
-**Rationale.** `FixedPool` and `SharedSource` have meaningfully different performance and correctness profiles.
-`FixedPool` parallelises builds by maintaining N isolated workspace copies (higher disk usage, true concurrency).
-`SharedSource` uses a single workspace protected by a file lock (minimal disk, sequential builds). A user
-choosing between them needs this information. The current docs force them to either read implementation code or
-guess. Good doc comments on a configuration enum are cheap to write and pay dividends every time a user reads
-the API.
-
-1. [ ] Expand the `WorkspaceMode` enum doc in `crates/grunt/src/config.rs` with a module-level explanation
-       of when each variant is appropriate, including: disk usage trade-offs, concurrency behaviour, and the
-       relationship with `max_concurrent_builds`.
-2. [ ] Expand each variant's doc comment with a one-liner on its concurrency model.
-3. [ ] Run `cargo doc --package grunt --no-deps --open` and visually verify the rendered output.
+1. [x] Add `pub struct CacheStats { pub artifacts: u64, pub total_bytes: u64 }` in
+       `crates/grunt/src/runtime.rs` near cache metadata types.
+2. [x] Re-export `CacheStats` in `crates/grunt/src/lib.rs`.
+3. [x] Change `Grunt::cache_stats()` to return `Result<CacheStats, Error>`.
+4. [x] Update call sites in `demo/src/main.rs`.
+5. [x] Run `cargo check --workspace` and `cargo test --workspace`.
 
 ---
 
-## 6. Stage Six: Collapse `CompiledScript::bind` into typed `prepare`
+## 5. Stage Five: Expand `WorkspaceMode` docs with operational trade-offs
 
-The current usage pattern is a three-step chain:
+Current docs define what each variant is, but not how to choose between them.
 
-```rust
-let compiled = grunt.prepare(source).await?;           // CompiledScript<S>
-let prepared = compiled.bind::<DemoRequest, DemoResponse>();  // PreparedScript<S, Req, Res>
-prepared.execute(req, state).await?
-```
-
-`bind` does nothing except attach phantom type parameters. The intermediate `CompiledScript<S>` type exists
-only to bridge the untyped compilation result and the typed execution handle.
-
-**Rationale.** The bind step adds a type that users must name and a call they must remember, with no benefit
-unless they need to hold an untyped compile result and late-bind types — a use case not demonstrated anywhere
-in the codebase. The ergonomic improvement is to add a generic `prepare` (or a `prepare_typed`) that returns
-a `PreparedScript` directly. The old `prepare` can be kept internally or deprecated: whichever is cleaner.
-The `CompiledScript` type can be kept for the `warnings` and `id` fields it exposes, but `bind` should either
-be removed or made an internal implementation detail. The proposed shape:
-
-```rust
-// New preferred API:
-let prepared = grunt.prepare::<DemoRequest, DemoResponse>(source).await?;
-prepared.execute(req, state).await?
-```
-
-Internal code can still use `CompiledScript` to pass the component hash and warnings before binding.
-
-1. [ ] Add `pub async fn prepare<Req, Res>(&self, source: impl Into<String>) -> Result<PreparedScript<S,
-       Req, Res>, Error>` to `Grunt<S>` in `runtime.rs`. Internally call the existing untyped prepare and
-       then bind.
-2. [ ] Rename the existing untyped `prepare` to `prepare_untyped` (or `compile`) and make it
-       `pub(crate)` to keep the GC and warmup logic working.
-3. [ ] Update `Grunt::check` (which calls `self.prepare`) to use the internal path.
-4. [ ] Update the demo (`demo/src/main.rs`) to use the new typed `prepare`.
-5. [ ] Update all integration tests and example scripts that call `prepare` + `bind`.
-6. [ ] Remove `CompiledScript::bind` from the public API (or keep `CompiledScript` as `pub` but
-       remove `bind` and make `CompiledScript` pub-for-inspection only).
-7. [ ] Run `cargo check --workspace` and `cargo test --workspace`.
+1. [x] Expand enum-level docs for `WorkspaceMode` in `crates/grunt/src/config.rs` with selection
+       guidance.
+2. [x] Expand variant docs for `SharedSource` and `FixedPool` with concurrency and disk trade-offs.
+3. [x] Explicitly document interaction with `max_concurrent_builds`.
+4. [x] Run `cargo doc --package grunt --no-deps` and inspect generated docs.
 
 ---
 
-## 7. Stage Seven: `Config` builder
+## 6. Stage Six: Add `ConfigBuilder` as an additive API
 
-`Config<S>` has 17 public fields and is constructed with a `Config::new()` partial constructor followed by
-naked field mutation, while `TemplateSpec` uses a builder. This inconsistency is jarring.
+`Config<S>` is large and currently configured through direct field mutation. Builder support can be
+added without immediate breaking changes.
 
-**Rationale.** Struct-literal or field-mutation construction of large config types is ergonomically fine in
-a single codebase but becomes a maintenance problem in a library: adding a new required field is a breaking
-change, and there is no validation hook. A builder gives the library freedom to validate field combinations
-(e.g. `max_concurrent_builds` must be at least 1 when `workspace_mode == FixedPool`), provide better
-documentation at the point of construction, and keep the `Config` struct fields private (removing the
-accidental exposure of internals like `epoch_interval` and `gc_interval` that most users should never touch).
-
-1. [ ] Add `pub struct ConfigBuilder<S>` to `crates/grunt/src/config.rs` with the same fields as `Config<S>`
-       but as `Option<T>` where defaults exist.
-2. [ ] Add `Config::builder(root_dir, template, host) -> ConfigBuilder<S>` constructor mirroring the current
-       `Config::new` required parameters.
-3. [ ] Add `with_*` builder methods for all optional fields: `with_execution_timeout`,
-       `with_max_memory_bytes`, `with_wasi_policy`, `with_workspace_mode`, `with_max_concurrent_builds`,
-       `with_cache_ttl`, `with_cache_max_bytes`, `with_skip_warmup`, etc.
-4. [ ] Add `ConfigBuilder::build(self) -> Config<S>` applying defaults for unset fields.
-5. [ ] Consider making `Config<S>` fields `pub(crate)` once the builder is in place, exposing only getters
-       for fields callers might need to inspect.
-6. [ ] Update the demo to use `Config::builder(...)...build()`.
-7. [ ] Keep `Config::new()` as a convenience alias for `Config::builder(...).build()` with a deprecation
-       note or simply remove it.
-8. [ ] Run `cargo check --workspace` and `cargo test --workspace`.
+1. [x] Add `pub struct ConfigBuilder<S>` in `crates/grunt/src/config.rs`.
+2. [x] Add `Config::builder(root_dir, template, host) -> ConfigBuilder<S>`.
+3. [x] Add builder methods for optional config fields used in public construction paths.
+4. [x] Add `ConfigBuilder::build(self) -> Config<S>` applying defaults.
+5. [x] Keep `Config::new` and existing public fields during this stage.
+6. [x] Migrate `demo/src/main.rs` to builder-style construction as a proving path.
+7. [x] Run `cargo check --workspace` and `cargo test --workspace`.
 
 ---
 
-## Future Directions (not scheduled, for later planning)
+## 7. Stage Seven: Optional tightening after builder adoption
 
-These items emerged from the review but are architectural in scope and warrant separate planning.
+Only perform this stage after Stage Six lands and downstream ergonomics are validated.
 
-- **Multi-endpoint scripts.** Currently one fixed `execute` signature per runtime. A named-endpoint model
-  (`run`, `validate`, `transform` etc.) would make scripts more expressive and reusable across different
-  call patterns within the same host.
+1. [x] Evaluate whether selected `Config<S>` fields should become private with getters.
+       Decision: keep fields public in this batch; builder is additive and avoids a broad breaking
+       migration for existing field-mutation call sites.
+2. [x] Decide whether to deprecate `Config::new` or keep it as convenience.
+       Decision: keep `Config::new` as a convenience alias to `Config::builder(...).build()`.
+3. [x] If privacy changes are made, update demo/tests and migration notes.
+       Not applicable in this batch because no field-privacy changes were made.
+4. [x] Run `cargo check --workspace` and `cargo test --workspace`.
 
-- **Streaming/incremental output.** The `execute` model is strictly one request, one response. A streaming
-  variant returning `impl Stream<Item = Chunk>` would suit long-running scripts in interactive LLM loops.
+---
 
-- **Typed guest error macro.** The system supports typed errors via `Error::as_guest_error::<E>()` but the
-  demo always uses `String`. A `#[grunt_guest::error]` derive or attribute macro that implements the
-  serialization contract would complete the typed error story end-to-end.
+## Future Directions (Validated, Unscheduled)
 
-- **Structured observability.** Cache hit rate, execution latency distribution, build queue depth, and
-  GC runs are all observable via tracing spans, but there are no documented span names or metric conventions.
-  A structured telemetry layer (or at minimum a documented tracing event naming scheme) would help operators.
+These are plausible architectural directions, but intentionally out of scope for the staged plan.
 
-- **`PreparedScript` execution pooling.** At high concurrency a single `PreparedScript` re-acquires locks
-  per call. A pool of pre-warmed execution contexts per script could meaningfully improve throughput under
-  load.
-
-- **Sandboxed stdout as a structured channel.** Guest stdout is currently discarded (or ends up in trap
-  `captured_stderr`). A structured side-channel from guest to host — without breaking the WASM boundary
-  — would make scripts more observable and debuggable.
+1. [ ] Multi-endpoint scripts.
+       Define a multi-export script contract so one script can expose multiple host-invokable
+       operations under one compilation unit.
+2. [ ] Streaming or incremental response model.
+       Evaluate WIT/runtime changes for long-running scripts that need chunked progress and partial
+       results.
+3. [ ] Typed guest error derive support.
+       Add derive/attribute tooling to reduce boilerplate around typed guest error payloads.
+4. [ ] Structured observability contract.
+       Document stable tracing event names and metric semantics for builds, cache, execution,
+       and GC.
+5. [ ] `PreparedScript` execution context pooling.
+       Investigate reusable instantiation/store strategies for high-concurrency workloads.
+6. [ ] Structured guest output side-channel.
+       Define a supported path for script diagnostics/events without overloading stderr.
