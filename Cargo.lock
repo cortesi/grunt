@@ -2448,6 +2448,7 @@ dependencies = [
  "libruskel",
  "postcard",
  "proc-macro2",
+ "quote",
  "redb",
  "serde",
  "serde_json",

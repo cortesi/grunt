@@ -45,6 +45,8 @@ fn run_success_script() {
     let (ok, output) = run_demo(&root, &["run", "demo/examples/success.rs"]);
     assert!(ok, "output:\n{output}");
     assert!(output.contains("success"), "output:\n{output}");
+    assert!(output.contains("demo-host::ticket-"), "output:\n{output}");
+    assert!(output.contains("(records=1)"), "output:\n{output}");
 }
 
 #[test]
@@ -62,6 +64,16 @@ fn run_trap_script() {
     let (ok, output) = run_demo(&root, &["run", "demo/examples/trap.rs"]);
     assert!(!ok, "output:\n{output}");
     assert!(output.contains("trap"), "output:\n{output}");
+    assert!(output.contains("ticket"), "output:\n{output}");
+}
+
+#[test]
+fn run_guest_error_script() {
+    let root = test_root("guest_error");
+    let (ok, output) = run_demo(&root, &["run", "demo/examples/guest_error.rs"]);
+    assert!(!ok, "output:\n{output}");
+    assert!(output.contains("guest_error"), "output:\n{output}");
+    assert!(output.contains("demo-host"), "output:\n{output}");
 }
 
 #[test]
@@ -70,4 +82,22 @@ fn cache_reset_creates_root() {
     let (ok, output) = run_demo(&root, &["cache", "reset"]);
     assert!(ok, "output:\n{output}");
     assert!(root.exists());
+}
+
+#[test]
+fn api_docs_hides_doc_hidden_items() {
+    let root = test_root("api_docs");
+    let (ok, output) = run_demo(&root, &["api-docs"]);
+    assert!(ok, "output:\n{output}");
+    assert!(output.contains("## Script API"), "output:\n{output}");
+    assert!(output.contains("fn host_name()"), "output:\n{output}");
+    assert!(output.contains("fn next_ticket()"), "output:\n{output}");
+    assert!(output.contains("fn record_line("), "output:\n{output}");
+    assert!(output.contains("pub struct EventLine"), "output:\n{output}");
+    assert!(output.contains("pub fn format_event"), "output:\n{output}");
+    assert!(
+        !output.contains("pub fn format_ticket"),
+        "output:\n{output}"
+    );
+    assert!(!output.contains("internal_state_len"), "output:\n{output}");
 }

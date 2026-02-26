@@ -1,9 +1,8 @@
-//! Integration tests for Grunt::api_docs().
+//! Integration tests for `Grunt::api_docs()`.
 //!
-//! These tests require the nightly Rust toolchain with the `rust-docs-json` component:
-//!   rustup component add rust-docs-json --toolchain nightly
+//! These tests may fetch dependencies and are ignored by default.
 //!
-//! Run with: cargo test -p grunt --test api_docs -- --ignored
+//! Run with: cargo test -p grunt --test `api_docs` -- --ignored
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,7 +12,7 @@ use grunt::{
 };
 
 #[tokio::test]
-#[ignore = "requires nightly toolchain with rust-docs-json component"]
+#[ignore = "integration test that may fetch dependencies"]
 async fn api_docs_renders_crates_io_dep() {
     let tmp = tempfile::tempdir().unwrap();
     let template = TemplateSpec {
@@ -39,19 +38,20 @@ async fn api_docs_renders_crates_io_dep() {
         rendered.contains("## Available Crates"),
         "missing crates section"
     );
-    // The section header uses "### <name> (<version>)" format.
-    assert!(rendered.contains("### serde"), "missing serde section");
-    // Ruskel either renders a meaningful skeleton or an explanatory error comment.
-    // Either way the skeleton field should be non-empty and surfaced in the output.
+    assert!(rendered.contains("`serde`"), "missing serde crate entry");
     assert!(
         rendered.contains("serde") && rendered.len() > 50,
         "rendered output too sparse: {rendered}"
     );
+    assert!(
+        !rendered.contains("grunt_guest"),
+        "should not expose internal grunt_guest surface: {rendered}"
+    );
 }
 
 #[tokio::test]
-#[ignore = "requires nightly toolchain with rust-docs-json component"]
-async fn api_docs_includes_host_docs_and_helpers() {
+#[ignore = "integration test that may fetch dependencies"]
+async fn api_docs_includes_host_docs_and_unified_surface() {
     struct MyApi;
 
     impl HostApi<()> for MyApi {
@@ -70,8 +70,8 @@ async fn api_docs_includes_host_docs_and_helpers() {
     let tmp = tempfile::tempdir().unwrap();
     let mut helpers = HashMap::new();
     helpers.insert(
-        PathBuf::from("prelude.rs"),
-        "pub use std::collections::HashMap;".into(),
+        PathBuf::from("src/surface.rs"),
+        "pub fn helper_label(input: &str) -> String { input.to_owned() }".into(),
     );
     let template = TemplateSpec {
         helpers_src: helpers,
@@ -84,29 +84,33 @@ async fn api_docs_includes_host_docs_and_helpers() {
     let rendered = docs.render();
 
     assert!(
-        rendered.contains("## Host Functions"),
-        "missing host functions section"
+        rendered.contains("## Script API"),
+        "missing script api section"
     );
     assert!(
-        rendered.contains("declare_host_fns!"),
-        "missing declare_host_fns"
+        rendered.contains("fn ping"),
+        "missing normalized host signature"
     );
     assert!(
-        rendered.contains("## Helper Modules"),
-        "missing helper modules section"
+        !rendered.contains("declare_host_fns!"),
+        "host docs should not include macro wrapper"
     );
     assert!(
-        rendered.contains("### prelude.rs"),
-        "missing prelude.rs section"
+        rendered.contains("## Script API"),
+        "missing script api section"
     );
     assert!(
-        rendered.contains("pub use std::collections::HashMap;"),
-        "missing helper content"
+        rendered.contains("pub fn helper_label(input: &str) -> String {}"),
+        "missing helper function signature"
+    );
+    assert!(
+        !rendered.contains("pub mod surface"),
+        "helper module name should not be exposed"
     );
 }
 
 #[tokio::test]
-#[ignore = "requires nightly toolchain with rust-docs-json component"]
+#[ignore = "integration test that may fetch dependencies"]
 async fn api_docs_git_dep_emits_note() {
     let tmp = tempfile::tempdir().unwrap();
     let template = TemplateSpec {
@@ -136,10 +140,9 @@ async fn api_docs_git_dep_emits_note() {
     let docs = grunt.api_docs().await.expect("api_docs");
     let rendered = docs.render();
 
-    // Git deps should produce a note in the skeleton indicating they cannot be rendered.
+    // Git deps should still be listed as available crates if init succeeds.
     assert!(
-        rendered.contains("cannot be rendered automatically")
-            || rendered.contains("## Available Crates"),
+        rendered.contains("mygitcrate") || rendered.contains("## Available Crates"),
         "unexpected output for git dep: {rendered}"
     );
 }

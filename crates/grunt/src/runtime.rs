@@ -1,5 +1,6 @@
 //! Main Grunt runtime type.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Display, Formatter};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -256,7 +257,8 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         };
 
         if !grunt.runtime.config.skip_warmup {
-            let warmup = "use prelude::*;\n\n#[grunt_guest::main]\nfn execute() -> Result<(), String> { Ok(()) }\n";
+            let warmup =
+                "use prelude::*;\n\n#[main]\nfn execute() -> Result<(), String> { Ok(()) }\n";
             let _ = grunt.prepare(warmup).await?;
         }
 
@@ -271,83 +273,62 @@ impl<S: Send + Sync + 'static> Grunt<S> {
     /// Generate API documentation for the script environment.
     ///
     /// Returns an [`ApiDocs`] containing:
-    /// - Host function documentation from [`crate::HostApi::api_docs`] if provided.
-    /// - Ruskel-rendered API skeletons for each template dependency.
-    /// - Helper source files from the template configuration.
-    ///
-    /// Requires the nightly Rust toolchain and `rust-docs-json` component for dependency
-    /// rendering. If ruskel fails to render a dependency, a diagnostic note is included
-    /// in the skeleton field rather than returning an error.
-    ///
-    /// Git dependencies are not rendered; a note is emitted instead.
+    /// - Host function signatures from [`crate::HostApi::api_docs`] if provided.
+    /// - Direct script-visible dependency crate names with resolved versions.
+    /// - Unified helper/prelude API surface generated via Ruskel.
     pub async fn api_docs(&self) -> Result<crate::apidocs::ApiDocs, GruntError> {
-        use crate::apidocs::{ApiDocs, DependencyDoc, HelperDoc};
-        use crate::config::DependencySource;
+        use crate::apidocs::{ApiDocs, DependencyDoc};
 
-        let host_functions = self.runtime.config.host.api_docs();
+        let host_functions = self
+            .runtime
+            .config
+            .host
+            .api_docs()
+            .as_deref()
+            .map(crate::apidocs::normalize_host_functions)
+            .transpose()
+            .map_err(|err| GruntError::internal(format!("invalid host api_docs(): {err}")))?;
+        let host_functions =
+            host_functions.and_then(|docs| (!docs.trim().is_empty()).then_some(docs));
 
-        let deps = self.runtime.config.template.dependencies.clone();
-        let dependencies = tokio::task::spawn_blocking(move || {
-            let ruskel = libruskel::Ruskel::new()
-                .with_silent(true)
-                .with_frontmatter(false);
-
-            let mut docs = Vec::new();
-            for dep in &deps {
-                let skeleton = match &dep.source {
-                    DependencySource::CratesIo => {
-                        let target = format!("{}@{}", dep.name, dep.version);
-                        ruskel
-                            .render(&target, false, false, dep.features.clone(), false)
-                            .unwrap_or_else(|err| {
-                                format!("// Could not render {}: {err}", dep.name)
-                            })
-                    }
-                    DependencySource::Path { path } => {
-                        let target = path.to_string_lossy().into_owned();
-                        ruskel
-                            .render(&target, false, false, dep.features.clone(), false)
-                            .unwrap_or_else(|err| {
-                                format!("// Could not render {}: {err}", dep.name)
-                            })
-                    }
-                    DependencySource::Git { url, .. } => {
-                        format!(
-                            "// Git dependency '{}' from {} cannot be rendered automatically.",
-                            dep.name, url
-                        )
-                    }
-                };
-                docs.push(DependencyDoc {
-                    name: dep.name.clone(),
-                    version: dep.version.clone(),
-                    skeleton,
-                });
-            }
-            docs
-        })
-        .await
-        .map_err(|e| GruntError::internal(format!("spawn_blocking failed: {e}")))?;
-
-        let helpers = self
+        let manifest_path = self
+            .runtime
+            .config
+            .root_dir
+            .join("workspace/template/Cargo.toml");
+        let allowed_packages = self
             .runtime
             .config
             .template
-            .helpers_src
+            .dependencies
             .iter()
-            .map(|(path, src)| HelperDoc {
-                filename: path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned()),
-                source: src.clone(),
+            .map(|dep| dep.name.clone())
+            .collect::<HashSet<_>>();
+        let dependencies = tokio::task::spawn_blocking(move || {
+            resolve_template_dependencies(&manifest_path, &allowed_packages)
+        })
+        .await
+        .map_err(|e| GruntError::internal(format!("spawn_blocking failed: {e}")))??;
+        let dependencies = dependencies
+            .into_iter()
+            .map(|dep| DependencyDoc {
+                crate_name: dep.crate_name,
+                package_name: dep.package_name,
+                version: dep.version,
             })
-            .collect();
+            .collect::<Vec<_>>();
+
+        let template_dir = self.runtime.config.root_dir.join("workspace/template");
+        let script_surface =
+            tokio::task::spawn_blocking(move || render_template_script_surface(&template_dir))
+                .await
+                .map_err(|e| GruntError::internal(format!("spawn_blocking failed: {e}")))??;
 
         Ok(ApiDocs {
+            script_contract: script_contract().to_owned(),
             host_functions,
             dependencies,
-            helpers,
+            script_surface,
         })
     }
 
@@ -591,6 +572,124 @@ async fn command_stdout(program: &str, args: &[&str]) -> Result<String, GruntErr
             String::from_utf8_lossy(&output.stderr)
         )))
     }
+}
+
+#[derive(Debug)]
+struct ResolvedTemplateDependency {
+    crate_name: String,
+    package_name: String,
+    version: String,
+}
+
+fn resolve_template_dependencies(
+    manifest_path: &Path,
+    allowed_packages: &HashSet<String>,
+) -> Result<Vec<ResolvedTemplateDependency>, GruntError> {
+    let mut command = cargo_metadata::MetadataCommand::new();
+    command.manifest_path(manifest_path);
+    command.other_options(vec!["--locked".to_owned()]);
+
+    let metadata = command
+        .exec()
+        .map_err(|err| GruntError::internal(format!("cargo metadata failed: {err}")))?;
+    let root_package = metadata
+        .root_package()
+        .ok_or_else(|| GruntError::internal("metadata missing root package".to_owned()))?;
+    let resolve = metadata
+        .resolve
+        .as_ref()
+        .ok_or_else(|| GruntError::internal("metadata missing resolve graph".to_owned()))?;
+    let root_node = resolve
+        .nodes
+        .iter()
+        .find(|node| node.id == root_package.id)
+        .ok_or_else(|| GruntError::internal("metadata missing root dependency node".to_owned()))?;
+
+    let packages_by_id = metadata
+        .packages
+        .iter()
+        .map(|package| (package.id.clone(), package))
+        .collect::<HashMap<_, _>>();
+
+    let mut resolved = Vec::new();
+    for dep in &root_package.dependencies {
+        if dep.kind != cargo_metadata::DependencyKind::Normal {
+            continue;
+        }
+        if !allowed_packages.contains(&dep.name) {
+            continue;
+        }
+
+        let dep_decl_name = dep.rename.clone().unwrap_or_else(|| dep.name.clone());
+        let mut dep_name_candidates = vec![
+            dep_decl_name.clone(),
+            dep_decl_name.replace('-', "_"),
+            dep.name.clone(),
+            dep.name.replace('-', "_"),
+        ];
+        dep_name_candidates.sort();
+        dep_name_candidates.dedup();
+
+        let Some(node_dep) = root_node
+            .deps
+            .iter()
+            .find(|node| dep_name_candidates.iter().any(|name| name == &node.name))
+        else {
+            // Optional dependencies that are not enabled do not appear in the resolve graph.
+            continue;
+        };
+        let package = packages_by_id.get(&node_dep.pkg).ok_or_else(|| {
+            GruntError::internal(format!(
+                "metadata missing package for dependency '{dep_decl_name}'"
+            ))
+        })?;
+        resolved.push(ResolvedTemplateDependency {
+            crate_name: node_dep.name.replace('-', "_"),
+            package_name: dep.name.clone(),
+            version: package.version.to_string(),
+        });
+    }
+
+    resolved.sort_by(|left, right| left.crate_name.cmp(&right.crate_name));
+    Ok(resolved)
+}
+
+fn script_contract() -> &'static str {
+    r#"use prelude::*;
+
+// Required entrypoint:
+#[main]
+fn execute(req: Req) -> Result<Res, Err> {
+    // ...
+}
+
+// Supported signatures:
+//   fn execute() -> Result<Res, Err>
+//   fn execute(req: Req) -> Result<Res, Err>
+//   fn execute()                      // fire-and-forget
+//
+// Constraints:
+// - Function name must be `execute`.
+// - `execute` accepts at most one argument.
+// - Argument, `Ok`, and `Err` types must serialize via serde.
+// - Declare direct host calls with `declare_host_fns!` when needed.
+// - Add `#[doc(hidden)]` to helper items or host declarations to hide internals from docs."#
+}
+
+fn render_template_script_surface(template_dir: &Path) -> Result<Option<String>, GruntError> {
+    let target = template_dir.to_string_lossy().into_owned();
+    let ruskel = libruskel::Ruskel::new()
+        .with_offline(true)
+        .with_silent(true)
+        .with_frontmatter(false);
+    let rendered = ruskel
+        .render(&target, false, false, Vec::new(), false)
+        .map_err(|err| {
+            GruntError::internal(format!("failed to render ruskel helper docs: {err}"))
+        })?;
+
+    crate::apidocs::unified_script_surface_from_ruskel(&rendered)
+        .map_err(|err| GruntError::internal(format!("failed to parse ruskel output: {err}")))
 }
 
 fn compute_cache_key(source: &str, revision: [u8; 32]) -> [u8; 32] {

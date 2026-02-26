@@ -44,7 +44,7 @@ pub fn generate_template(
 
     fs::write(
         dest_dir.join("src/script.rs"),
-        "// script placeholder\nuse prelude::*;\n\n#[grunt_guest::main]\nfn execute() -> Result<(), String> {\n    Ok(())\n}\n",
+        "// script placeholder\nuse prelude::*;\n\n#[main]\nfn execute() -> Result<(), String> {\n    Ok(())\n}\n",
     )
     .map_err(|err| {
         GruntError::internal(format!("failed to write src/script.rs: {err}"))
@@ -154,8 +154,12 @@ fn render_lib_rs(spec: &TemplateSpec) -> String {
 
 fn render_prelude_rs(spec: &TemplateSpec) -> String {
     let mut out = String::new();
+    out.push_str("pub use grunt_guest::declare_host_fns;\n");
+    out.push_str("pub use grunt_guest::main;\n");
+
     for dep in &spec.dependencies {
-        out.push_str(&format!("pub use {}::*;\n", dep.name.replace('-', "_")));
+        let dep_name = dep.name.replace('-', "_");
+        out.push_str(&format!("pub use {dep_name} as {dep_name};\n"));
     }
 
     for module in helper_modules(spec) {
@@ -236,12 +240,20 @@ mod tests {
         );
 
         let spec = TemplateSpec {
-            dependencies: vec![Dependency {
-                name: "serde".to_owned(),
-                version: "1".to_owned(),
-                source: DependencySource::CratesIo,
-                features: vec!["derive".to_owned()],
-            }],
+            dependencies: vec![
+                Dependency {
+                    name: "serde".to_owned(),
+                    version: "1".to_owned(),
+                    source: DependencySource::CratesIo,
+                    features: vec!["derive".to_owned()],
+                },
+                Dependency {
+                    name: "serde_json".to_owned(),
+                    version: "1".to_owned(),
+                    source: DependencySource::CratesIo,
+                    features: vec![],
+                },
+            ],
             helpers_src: helpers,
             compile_policy: CompilePolicy::default(),
         };
@@ -257,5 +269,13 @@ mod tests {
 
         let cargo = fs::read_to_string(tmp.path().join("Cargo.toml")).expect("cargo toml");
         assert!(cargo.contains("serde"));
+
+        let prelude = fs::read_to_string(tmp.path().join("src/prelude.rs")).expect("prelude");
+        assert!(prelude.contains("pub use grunt_guest::declare_host_fns;"));
+        assert!(prelude.contains("pub use grunt_guest::main;"));
+        assert!(prelude.contains("pub use serde as serde;"));
+        assert!(prelude.contains("pub use serde_json as serde_json;"));
+        assert!(!prelude.contains("pub use serde::*;"));
+        assert!(!prelude.contains("pub use serde_json::*;"));
     }
 }

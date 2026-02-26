@@ -262,7 +262,7 @@ fn scrub_slot(path: &Path) {
     }
     let _ = fs::write(
         &script_path,
-        "// script placeholder\n#[grunt_guest::main]\nfn execute() -> Result<(), String> { Ok(()) }\n",
+        "// script placeholder\nuse prelude::*;\n\n#[main]\nfn execute() -> Result<(), String> { Ok(()) }\n",
     );
 }
 

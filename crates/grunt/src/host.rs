@@ -70,17 +70,16 @@ pub trait HostApi<S>: Send + Sync {
     /// Documentation for host functions exposed to scripts.
     ///
     /// Return a string describing the host functions available to scripts. The recommended
-    /// format is a `grunt_guest::declare_host_fns!` block with doc comments:
+    /// format is a set of `fn` declarations with optional doc comments:
     ///
     /// ```text
-    /// grunt_guest::declare_host_fns! {
-    ///     /// Fetch a user by ID. Returns the user or an error message.
-    ///     fn get_user(id: u64) -> Result<User, String>;
-    /// }
+    /// /// Fetch a user by ID. Returns the user or an error message.
+    /// fn get_user(id: u64) -> Result<User, String>;
     /// ```
     ///
-    /// Any format useful to LLMs is acceptable; this string is embedded verbatim in
-    /// the API documentation returned by [`Grunt::api_docs`].
+    /// A `declare_host_fns! { ... }` wrapper is also accepted and normalized automatically.
+    /// Mark declarations with `#[doc(hidden)]` to keep them out of generated docs when
+    /// wrappers in helper modules should be the only surfaced API.
     fn api_docs(&self) -> Option<String> {
         None
     }

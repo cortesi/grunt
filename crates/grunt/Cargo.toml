@@ -17,6 +17,7 @@ libruskel.workspace = true
 indexmap.workspace = true
 postcard.workspace = true
 proc-macro2.workspace = true
+quote.workspace = true
 redb.workspace = true
 serde.workspace = true
 thiserror.workspace = true
