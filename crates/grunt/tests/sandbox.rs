@@ -36,10 +36,7 @@ fn execute() -> Result<(), String> {
 "#,
     );
     let result = run_script(source, Duration::from_millis(200), 32 * 1024 * 1024).await;
-    assert!(
-        matches!(result, Err(Error::Timeout) | Err(Error::Trap { .. })),
-        "result: {result:?}"
-    );
+    assert!(matches!(result, Err(Error::Timeout)), "result: {result:?}");
 }
 
 #[tokio::test]

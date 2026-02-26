@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use wasmtime::StoreContextMut;
 use wasmtime::component::Linker;
+use wasmtime::{StoreContextMut, Trap};
 use wasmtime_wasi::p2::add_to_linker_async;
 
 use crate::codex;
@@ -16,6 +16,14 @@ use crate::host::HostRegistry;
 use crate::vault::cache::ComponentCache;
 use crate::vault::engine::EngineRuntime;
 use crate::vault::store::{StoreData, build_store};
+
+fn is_timeout_trap(err: &wasmtime::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<Trap>()
+            .is_some_and(|trap| matches!(trap, Trap::Interrupt))
+    })
+}
 
 /// Resolve an `InstancePre` from the component cache, loading from the artifact
 /// cache on a miss.
@@ -136,8 +144,7 @@ where
         Err(err) => {
             let stderr = String::from_utf8_lossy(&store.data().stderr.contents()).into_owned();
             let message = err.to_string();
-            let lower = message.to_lowercase();
-            if lower.contains("interrupt") || lower.contains("deadline") {
+            if is_timeout_trap(&err) {
                 tracing::info!(
                     counter_increment = 1_u64,
                     script_id = %hex::encode(script_id),
