@@ -1,6 +1,6 @@
 //! Template workspace generation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,6 +10,73 @@ use crate::error::GruntError;
 
 /// Internal WIT world used by Grunt.
 pub const GRUNT_RUNTIME_WIT: &str = include_str!("../../wit/grunt-runtime.wit");
+
+#[derive(Debug, Clone)]
+pub(crate) struct GeneratedHelper {
+    pub label: String,
+    pub module_name: String,
+    pub relative_path: PathBuf,
+    pub source: String,
+}
+
+pub(crate) fn generated_helpers(spec: &TemplateSpec) -> Vec<GeneratedHelper> {
+    spec.helpers
+        .iter()
+        .enumerate()
+        .map(|(index, helper)| {
+            let slug = normalized_helper_label(&helper.label);
+            let module_name = format!("__grunt_helper_{index:03}_{slug}");
+            let relative_path = PathBuf::from("src").join(format!("{module_name}.rs"));
+            GeneratedHelper {
+                label: helper.label.clone(),
+                module_name,
+                relative_path,
+                source: helper.source.clone(),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn helper_diagnostic_labels(spec: &TemplateSpec) -> BTreeMap<String, String> {
+    generated_helpers(spec)
+        .into_iter()
+        .map(|helper| {
+            (
+                helper.relative_path.to_string_lossy().replace('\\', "/"),
+                helper.label,
+            )
+        })
+        .collect()
+}
+
+fn normalized_helper_label(label: &str) -> String {
+    let mut normalized = String::new();
+    let mut last_was_underscore = false;
+    for ch in label.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() {
+            ch.to_ascii_lowercase()
+        } else {
+            '_'
+        };
+        if mapped == '_' {
+            if last_was_underscore {
+                continue;
+            }
+            last_was_underscore = true;
+            normalized.push(mapped);
+            continue;
+        }
+        last_was_underscore = false;
+        normalized.push(mapped);
+    }
+
+    let trimmed = normalized.trim_matches('_');
+    if trimmed.is_empty() {
+        "helper".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
 
 /// Generate a template workspace at `dest_dir`.
 pub fn generate_template(
@@ -53,8 +120,8 @@ pub fn generate_template(
     fs::write(dest_dir.join("wit/grunt-runtime.wit"), GRUNT_RUNTIME_WIT)
         .map_err(|err| GruntError::internal(format!("failed to write wit file: {err}")))?;
 
-    for (relative, content) in &spec.helpers_src {
-        let path = dest_dir.join(relative);
+    for helper in generated_helpers(spec) {
+        let path = dest_dir.join(&helper.relative_path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
                 GruntError::internal(format!(
@@ -63,7 +130,7 @@ pub fn generate_template(
                 ))
             })?;
         }
-        fs::write(&path, content).map_err(|err| {
+        fs::write(&path, &helper.source).map_err(|err| {
             GruntError::internal(format!("failed to write helper {}: {err}", path.display()))
         })?;
     }
@@ -172,25 +239,10 @@ fn render_prelude_rs(spec: &TemplateSpec) -> String {
 }
 
 fn helper_modules(spec: &TemplateSpec) -> BTreeSet<String> {
-    let mut modules = BTreeSet::new();
-    for path in spec.helpers_src.keys() {
-        if let Some(module) = helper_module_name(path) {
-            modules.insert(module);
-        }
-    }
-    modules
-}
-
-fn helper_module_name(path: &Path) -> Option<String> {
-    let normalized = path.to_string_lossy().replace('\\', "/");
-    if !normalized.starts_with("src/") || !normalized.ends_with(".rs") {
-        return None;
-    }
-    let stem = PathBuf::from(normalized)
-        .file_stem()?
-        .to_string_lossy()
-        .replace('-', "_");
-    Some(stem)
+    generated_helpers(spec)
+        .into_iter()
+        .map(|helper| helper.module_name)
+        .collect()
 }
 
 fn generate_lockfile(dest_dir: &Path) -> Result<(), GruntError> {
@@ -216,15 +268,14 @@ fn generate_lockfile(dest_dir: &Path) -> Result<(), GruntError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use tempfile::tempdir;
 
     use crate::config::{CompilePolicy, Dependency, DependencySource, TemplateSpec};
 
-    use super::generate_template;
+    use super::{generate_template, generated_helpers, normalized_helper_label};
 
     #[test]
     fn writes_expected_files() {
@@ -233,30 +284,22 @@ mod tests {
             .join("../grunt-guest")
             .canonicalize()
             .expect("resolve grunt-guest path");
-        let mut helpers = HashMap::new();
-        helpers.insert(
-            PathBuf::from("src/helpers.rs"),
-            "pub fn helper() -> u32 { 7 }".to_owned(),
-        );
-
-        let spec = TemplateSpec {
-            dependencies: vec![
-                Dependency {
-                    name: "serde".to_owned(),
-                    version: "1".to_owned(),
-                    source: DependencySource::CratesIo,
-                    features: vec!["derive".to_owned()],
-                },
-                Dependency {
-                    name: "serde_json".to_owned(),
-                    version: "1".to_owned(),
-                    source: DependencySource::CratesIo,
-                    features: vec![],
-                },
-            ],
-            helpers_src: helpers,
-            compile_policy: CompilePolicy::default(),
-        };
+        let spec = TemplateSpec::builder()
+            .dependency(Dependency {
+                name: "serde".to_owned(),
+                version: "1".to_owned(),
+                source: DependencySource::CratesIo,
+                features: vec!["derive".to_owned()],
+            })
+            .dependency(Dependency {
+                name: "serde_json".to_owned(),
+                version: "1".to_owned(),
+                source: DependencySource::CratesIo,
+                features: vec![],
+            })
+            .compile_policy(CompilePolicy::default())
+            .helper("helpers", "pub fn helper() -> u32 { 7 }")
+            .build();
 
         generate_template(&spec, tmp.path(), &grunt_guest_path).expect("generate");
 
@@ -265,7 +308,10 @@ mod tests {
         assert!(tmp.path().join("src/lib.rs").exists());
         assert!(tmp.path().join("src/prelude.rs").exists());
         assert!(tmp.path().join("wit/grunt-runtime.wit").exists());
-        assert!(tmp.path().join("src/helpers.rs").exists());
+
+        let generated = generated_helpers(&spec);
+        assert_eq!(generated.len(), 1);
+        assert!(tmp.path().join(&generated[0].relative_path).exists());
 
         let cargo = fs::read_to_string(tmp.path().join("Cargo.toml")).expect("cargo toml");
         assert!(cargo.contains("serde"));
@@ -277,5 +323,11 @@ mod tests {
         assert!(prelude.contains("pub use serde_json as serde_json;"));
         assert!(!prelude.contains("pub use serde::*;"));
         assert!(!prelude.contains("pub use serde_json::*;"));
+    }
+
+    #[test]
+    fn helper_label_normalization_fallbacks() {
+        assert_eq!(normalized_helper_label("Demo Surface"), "demo_surface");
+        assert_eq!(normalized_helper_label("___"), "helper");
     }
 }

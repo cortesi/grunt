@@ -1,6 +1,6 @@
 //! Main Grunt runtime type.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Debug, Display, Formatter};
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -45,6 +45,7 @@ struct RuntimeState<S: Send + Sync + 'static> {
     revision: [u8; 32],
     revision_hex: String,
     auto_host_declarations: String,
+    helper_diagnostic_labels: BTreeMap<String, String>,
     build_target_dir: PathBuf,
     toolchain: ToolchainInfo,
     pool: WorkspacePoolState,
@@ -226,6 +227,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         )?);
 
         let (host_registry, auto_host_declarations) = build_host_registry(&config)?;
+        let helper_diagnostic_labels = template::helper_diagnostic_labels(&config.template);
 
         let engine = Arc::new(EngineRuntime::new(&config.root_dir, config.epoch_interval)?);
         let linker = Arc::new(crate::vault::execute::build_linker(&engine)?);
@@ -236,6 +238,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             revision,
             revision_hex,
             auto_host_declarations,
+            helper_diagnostic_labels,
             build_target_dir,
             toolchain,
             pool,
@@ -380,6 +383,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             &self.runtime.build_target_dir,
             &self.runtime.config.template.compile_policy,
             &self.runtime.toolchain,
+            &self.runtime.helper_diagnostic_labels,
             self.runtime.engine.engine().clone(),
         )
         .await

@@ -1,6 +1,5 @@
 //! Demo CLI for Grunt.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -9,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use grunt::{
-    CompilePolicy, Dependency, DependencySource, Grunt, GruntConfig, GruntError, HostApi,
-    HostRegistry, TemplateSpec, WasiPolicy,
+    Dependency, DependencySource, Grunt, GruntConfig, GruntError, HostApi, HostRegistry,
+    TemplateSpec, WasiPolicy,
 };
 
 #[derive(Parser, Debug)]
@@ -67,6 +66,8 @@ impl Default for DemoHostState {
 
 #[derive(Debug, Default)]
 struct DemoHostApi;
+
+const DEMO_SURFACE_SRC: &str = include_str!("../scripts/demo_surface.rs");
 
 impl HostApi<DemoHostState> for DemoHostApi {
     fn register(
@@ -154,52 +155,15 @@ async fn run_cli() -> Result<ExitCode> {
 }
 
 fn demo_config(root_dir: PathBuf, skip_warmup: bool) -> GruntConfig<DemoHostState> {
-    let mut helpers_src = HashMap::new();
-    helpers_src.insert(
-        PathBuf::from("src/demo_surface.rs"),
-        r#"/// Structured event shape scripts can use when formatting lines.
-pub struct EventLine {
-    /// Canonical host label.
-    pub label: String,
-    /// Monotonic ticket number.
-    pub ticket: u64,
-}
-
-impl EventLine {
-    /// Build a new event descriptor from script-visible host data.
-    pub fn new(label: String, ticket: u64) -> Self {
-        Self { label, ticket }
-    }
-}
-
-/// Normalize host labels into a stable lowercase slug.
-pub fn canonicalize_label(raw: &str) -> String {
-    raw.trim().to_lowercase().replace(' ', "-")
-}
-
-#[doc(hidden)]
-pub fn format_ticket(ticket: u64) -> String {
-    let mut buf = itoa::Buffer::new();
-    format!("ticket-{}", buf.format(ticket))
-}
-
-/// Format an event line from a structured event descriptor.
-pub fn format_event(event: &EventLine) -> String {
-    format!("{}::{}", event.label, format_ticket(event.ticket))
-}"#
-        .to_owned(),
-    );
-
-    let spec = TemplateSpec {
-        dependencies: vec![Dependency {
+    let spec = TemplateSpec::builder()
+        .dependency(Dependency {
             name: "itoa".to_owned(),
             version: "1".to_owned(),
             source: DependencySource::CratesIo,
             features: vec![],
-        }],
-        helpers_src,
-        compile_policy: CompilePolicy::default(),
-    };
+        })
+        .helper("demo_surface", DEMO_SURFACE_SRC)
+        .build();
     let mut config = GruntConfig::new(root_dir, spec, Box::new(DemoHostApi));
     config.max_concurrent_builds = 2;
     config.execution_timeout = Duration::from_secs(5);

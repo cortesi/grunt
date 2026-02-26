@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{DependencySource, GruntConfig};
 use crate::error::GruntError;
+use crate::forge::template::generated_helpers;
 
 /// Compute the deterministic template revision digest.
 pub fn compute<S>(config: &GruntConfig<S>, rustc_version: &str) -> Result<[u8; 32], GruntError> {
@@ -41,11 +42,10 @@ pub fn compute<S>(config: &GruntConfig<S>, rustc_version: &str) -> Result<[u8; 3
         feed_str(&mut hasher, banned);
     }
 
-    let mut helpers: Vec<_> = config.template.helpers_src.iter().collect();
-    helpers.sort_by(|(a, _), (b, _)| a.cmp(b));
-    for (path, content) in helpers {
-        feed_str(&mut hasher, &path.display().to_string());
-        feed_str(&mut hasher, content);
+    for helper in generated_helpers(&config.template) {
+        feed_str(&mut hasher, &helper.relative_path.display().to_string());
+        feed_str(&mut hasher, &helper.label);
+        feed_str(&mut hasher, &helper.source);
     }
 
     Ok(hasher.finalize().into())
@@ -136,18 +136,15 @@ fn collect_files(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
-    use crate::config::{CompilePolicy, Dependency, DependencySource, GruntConfig, TemplateSpec};
+    use crate::config::{
+        CompilePolicy, Dependency, DependencySource, GruntConfig, TemplateHelper, TemplateSpec,
+    };
 
     use super::compute;
 
     fn config() -> GruntConfig<()> {
-        let mut helpers = std::collections::HashMap::new();
-        helpers.insert(PathBuf::from("src/helpers.rs"), "pub fn a() {}".to_owned());
-
         GruntConfig::new(
-            PathBuf::from("."),
+            std::path::PathBuf::from("."),
             TemplateSpec {
                 dependencies: vec![Dependency {
                     name: "serde".to_owned(),
@@ -155,7 +152,7 @@ mod tests {
                     source: DependencySource::CratesIo,
                     features: vec!["derive".to_owned()],
                 }],
-                helpers_src: helpers,
+                helpers: vec![TemplateHelper::new("helpers", "pub fn a() {}")],
                 compile_policy: CompilePolicy::default(),
             },
             Box::new(()),
@@ -174,9 +171,7 @@ mod tests {
     fn helper_changes_hash() {
         let mut cfg = config();
         let a = compute(&cfg, "rustc 1").expect("hash");
-        cfg.template
-            .helpers_src
-            .insert(PathBuf::from("src/helpers.rs"), "changed".to_owned());
+        cfg.template.helpers[0].source = "changed".to_owned();
         let b = compute(&cfg, "rustc 1").expect("hash");
         assert_ne!(a, b);
     }

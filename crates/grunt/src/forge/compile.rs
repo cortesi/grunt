@@ -1,5 +1,6 @@
 //! Cargo build execution.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use tokio::process::Command;
@@ -25,6 +26,7 @@ pub async fn compile_workspace(
     target_dir: &Path,
     policy: &CompilePolicy,
     toolchain: &ToolchainInfo,
+    helper_diagnostic_labels: &BTreeMap<String, String>,
     engine: Engine,
 ) -> Result<CompileOutput, GruntError> {
     let mut command = Command::new("cargo");
@@ -47,7 +49,13 @@ pub async fn compile_workspace(
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
-    let parsed = diag::parse(&stdout, &stderr, toolchain, output.status.success());
+    let parsed = diag::parse(
+        &stdout,
+        &stderr,
+        toolchain,
+        helper_diagnostic_labels,
+        output.status.success(),
+    );
     if let Some(report) = parsed.report {
         return Err(GruntError::CompileError(report));
     }

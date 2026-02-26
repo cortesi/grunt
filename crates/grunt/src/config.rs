@@ -1,6 +1,6 @@
 //! Configuration types for Grunt.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -88,19 +88,89 @@ pub enum WorkspaceMode {
 pub struct TemplateSpec {
     /// Dependency list available to script builds.
     pub dependencies: Vec<Dependency>,
-    /// Additional helper source files.
-    pub helpers_src: HashMap<PathBuf, String>,
+    /// Additional labeled helper sources.
+    pub helpers: Vec<TemplateHelper>,
     /// Build-time policy flags.
     pub compile_policy: CompilePolicy,
+}
+
+impl TemplateSpec {
+    /// Create a builder for `TemplateSpec`.
+    pub fn builder() -> TemplateSpecBuilder {
+        TemplateSpecBuilder::new()
+    }
 }
 
 impl Default for TemplateSpec {
     fn default() -> Self {
         Self {
             dependencies: Vec::new(),
-            helpers_src: HashMap::new(),
+            helpers: Vec::new(),
             compile_policy: CompilePolicy::default(),
         }
+    }
+}
+
+/// Labeled helper source content added to the template prelude.
+#[derive(Debug, Clone)]
+pub struct TemplateHelper {
+    /// Host-defined label used for debugging and diagnostics.
+    pub label: String,
+    /// Rust source content for the helper.
+    pub source: String,
+}
+
+impl TemplateHelper {
+    /// Construct a helper from a label and source content.
+    pub fn new(label: impl Into<String>, source: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            source: source.into(),
+        }
+    }
+}
+
+/// Builder for [`TemplateSpec`].
+#[derive(Debug, Clone)]
+pub struct TemplateSpecBuilder {
+    spec: TemplateSpec,
+}
+
+impl TemplateSpecBuilder {
+    /// Create a builder with default template settings.
+    pub fn new() -> Self {
+        Self {
+            spec: TemplateSpec::default(),
+        }
+    }
+
+    /// Add a dependency to the template.
+    pub fn dependency(mut self, dependency: Dependency) -> Self {
+        self.spec.dependencies.push(dependency);
+        self
+    }
+
+    /// Add a helper source with a host-facing debug label.
+    pub fn helper(mut self, label: impl Into<String>, source: impl Into<String>) -> Self {
+        self.spec.helpers.push(TemplateHelper::new(label, source));
+        self
+    }
+
+    /// Override compile policy for the template.
+    pub fn compile_policy(mut self, compile_policy: CompilePolicy) -> Self {
+        self.spec.compile_policy = compile_policy;
+        self
+    }
+
+    /// Finalize and return the template specification.
+    pub fn build(self) -> TemplateSpec {
+        self.spec
+    }
+}
+
+impl Default for TemplateSpecBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -242,5 +312,29 @@ mod tests {
     fn defaults_are_strict() {
         let cfg = GruntConfig::<()>::new(PathBuf::from("."), TemplateSpec::default(), Box::new(()));
         assert!(cfg.template.compile_policy.forbid_unsafe);
+    }
+
+    #[test]
+    fn template_spec_builder_populates_helpers_and_dependencies() {
+        let policy = CompilePolicy {
+            forbid_unsafe: false,
+            ..CompilePolicy::default()
+        };
+        let template = TemplateSpec::builder()
+            .dependency(Dependency {
+                name: "itoa".to_owned(),
+                version: "1".to_owned(),
+                source: DependencySource::CratesIo,
+                features: Vec::new(),
+            })
+            .compile_policy(policy)
+            .helper("demo_surface", "pub fn helper() {}")
+            .build();
+
+        assert_eq!(template.dependencies.len(), 1);
+        assert_eq!(template.helpers.len(), 1);
+        assert_eq!(template.helpers[0].label, "demo_surface");
+        assert_eq!(template.helpers[0].source, "pub fn helper() {}");
+        assert!(!template.compile_policy.forbid_unsafe);
     }
 }

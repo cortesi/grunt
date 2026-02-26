@@ -11,8 +11,8 @@ pub(crate) mod vault;
 
 pub use apidocs::{ApiDocs, DependencyDoc};
 pub use config::{
-    CompilePolicy, Dependency, DependencySource, ExecuteLimits, GruntConfig, TemplateSpec,
-    WasiPolicy, WorkspaceMode,
+    CompilePolicy, Dependency, DependencySource, ExecuteLimits, GruntConfig, TemplateHelper,
+    TemplateSpec, TemplateSpecBuilder, WasiPolicy, WorkspaceMode,
 };
 pub use error::{
     CodeFrame, CompileReport, DecodeError, Diagnostic, DiagnosticLevel, DiagnosticSpan,

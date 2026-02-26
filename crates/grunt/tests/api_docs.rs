@@ -4,9 +4,6 @@
 //!
 //! Run with: cargo test -p grunt --test `api_docs` -- --ignored
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-
 use grunt::{
     Dependency, DependencySource, Grunt, GruntConfig, HostApi, HostRegistry, TemplateSpec,
 };
@@ -68,15 +65,12 @@ async fn api_docs_includes_host_docs_and_unified_surface() {
     }
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut helpers = HashMap::new();
-    helpers.insert(
-        PathBuf::from("src/surface.rs"),
-        "pub fn helper_label(input: &str) -> String { input.to_owned() }".into(),
-    );
-    let template = TemplateSpec {
-        helpers_src: helpers,
-        ..Default::default()
-    };
+    let template = TemplateSpec::builder()
+        .helper(
+            "surface",
+            "pub fn helper_label(input: &str) -> String { input.to_owned() }",
+        )
+        .build();
     let config = GruntConfig::<()>::new(tmp.path().to_path_buf(), template, Box::new(MyApi));
     let grunt = Grunt::new(config).await.expect("grunt init");
 
