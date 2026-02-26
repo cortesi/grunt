@@ -6,7 +6,7 @@ use std::fs;
 
 use tempfile::tempdir;
 
-use grunt::{Grunt, GruntError};
+use grunt::{Error, Grunt};
 
 #[tokio::test]
 async fn cancel_prepare_leaves_no_tmp_artifacts() {
@@ -75,7 +75,7 @@ fn execute() -> Result<(), String> {
         .prepare(source)
         .await
         .expect_err("expected internal error");
-    assert!(matches!(err, GruntError::Internal(_)), "err: {err}");
+    assert!(matches!(err, Error::Internal(_)), "err: {err}");
 }
 
 #[tokio::test]
@@ -99,7 +99,7 @@ fn execute() -> Result<(), String> {
     let prepared = compiled.bind::<(), ()>();
     let err = prepared.execute((), ()).await.expect_err("expected trap");
     match err {
-        GruntError::Trap {
+        Error::Trap {
             captured_stderr, ..
         } => assert_eq!(captured_stderr.len(), 65_536),
         other => panic!("expected trap, got {other:?}"),

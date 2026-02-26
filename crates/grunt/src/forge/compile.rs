@@ -8,7 +8,7 @@ use wasmtime::Engine;
 use wasmtime::component::Component;
 
 use crate::config::CompilePolicy;
-use crate::error::{Diagnostic, GruntError, ToolchainInfo};
+use crate::error::{Diagnostic, Error, ToolchainInfo};
 use crate::forge::diag;
 
 /// Successful compile output.
@@ -28,7 +28,7 @@ pub async fn compile_workspace(
     toolchain: &ToolchainInfo,
     helper_diagnostic_labels: &BTreeMap<String, String>,
     engine: Engine,
-) -> Result<CompileOutput, GruntError> {
+) -> Result<CompileOutput, Error> {
     let mut command = Command::new("cargo");
     command
         .arg("build")
@@ -44,7 +44,7 @@ pub async fn compile_workspace(
     let output = command
         .output()
         .await
-        .map_err(|err| GruntError::internal(format!("failed to run cargo build: {err}")))?;
+        .map_err(|err| Error::internal(format!("failed to run cargo build: {err}")))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
@@ -57,21 +57,21 @@ pub async fn compile_workspace(
         output.status.success(),
     );
     if let Some(report) = parsed.report {
-        return Err(GruntError::CompileError(report));
+        return Err(Error::CompileError(report));
     }
 
     let wasm_path = parsed
         .artifact_path
         .unwrap_or_else(|| slot_dir.join("target/wasm32-wasip2/debug/grunt_script.wasm"));
     let bytes = tokio::fs::read(&wasm_path).await.map_err(|err| {
-        GruntError::internal(format!(
+        Error::internal(format!(
             "compiled artifact missing at {}: {err}",
             wasm_path.display()
         ))
     })?;
 
     if bytes.len() as u64 > policy.max_artifact_bytes {
-        return Err(GruntError::internal(format!(
+        return Err(Error::internal(format!(
             "artifact exceeds max_artifact_bytes ({} > {})",
             bytes.len(),
             policy.max_artifact_bytes
@@ -82,10 +82,10 @@ pub async fn compile_workspace(
     let is_valid =
         tokio::task::spawn_blocking(move || Component::new(&engine, &bytes_clone).is_ok())
             .await
-            .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("spawn_blocking failed: {err}")))?;
 
     if !is_valid {
-        return Err(GruntError::internal(
+        return Err(Error::internal(
             "compiled artifact did not match expected world shape".to_string(),
         ));
     }

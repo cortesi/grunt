@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use grunt::{
-    Dependency, DependencySource, Grunt, GruntConfig, GruntError, GruntErrorDisposition, HostApi,
-    HostRegistry, TemplateSpec, WasiPolicy,
+    Dependency, DependencySource, ErrorDisposition, Grunt, HostApi, HostRegistry, TemplateSpec,
+    WasiPolicy,
 };
 
 mod demo_types;
@@ -125,35 +125,7 @@ impl HostApi<DemoHostState> for DemoHostApi {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run_cli().await {
-        Ok(code) => code,
-        Err(err) => {
-            eprintln!("host_error: {err:#}");
-            ExitCode::from(1)
-        }
-    }
-}
-
-async fn run_cli() -> Result<ExitCode> {
-    let cli = Cli::parse();
-
-    match cli.command {
-        Commands::Run { script_file } => {
-            run_script(demo_config(cli.root_dir, cli.no_warmup), &script_file).await
-        }
-        Commands::Cache {
-            command: CacheCommand::Reset,
-        } => reset_cache(demo_config(cli.root_dir, cli.no_warmup)).await,
-        Commands::Cache {
-            command: CacheCommand::Info,
-        } => cache_info(demo_config(cli.root_dir, cli.no_warmup)).await,
-        Commands::ApiDocs => api_docs_cmd(demo_config(cli.root_dir, cli.no_warmup)).await,
-    }
-}
-
-fn demo_config(root_dir: PathBuf, skip_warmup: bool) -> GruntConfig<DemoHostState> {
+fn demo_config(root_dir: PathBuf, skip_warmup: bool) -> grunt::Config<DemoHostState> {
     let spec = TemplateSpec::builder()
         .dependency(Dependency {
             name: "itoa".to_owned(),
@@ -163,7 +135,7 @@ fn demo_config(root_dir: PathBuf, skip_warmup: bool) -> GruntConfig<DemoHostStat
         })
         .helper("demo_script_api", DEMO_SCRIPT_API_SRC)
         .build();
-    let mut config = GruntConfig::new(root_dir, spec, Box::new(DemoHostApi));
+    let mut config = grunt::Config::new(root_dir, spec, Box::new(DemoHostApi));
     config.max_concurrent_builds = 2;
     config.execution_timeout = Duration::from_secs(5);
     config.skip_warmup = skip_warmup;
@@ -171,7 +143,7 @@ fn demo_config(root_dir: PathBuf, skip_warmup: bool) -> GruntConfig<DemoHostStat
     config
 }
 
-async fn run_script(config: GruntConfig<DemoHostState>, script_file: &Path) -> Result<ExitCode> {
+async fn run_script(config: grunt::Config<DemoHostState>, script_file: &Path) -> Result<ExitCode> {
     let source = fs::read_to_string(script_file)
         .with_context(|| format!("failed to read script {}", script_file.display()))?;
 
@@ -210,7 +182,7 @@ fn demo_request() -> DemoRequest {
     }
 }
 
-async fn reset_cache(config: GruntConfig<DemoHostState>) -> Result<ExitCode> {
+async fn reset_cache(config: grunt::Config<DemoHostState>) -> Result<ExitCode> {
     if config.root_dir.exists() {
         fs::remove_dir_all(&config.root_dir)
             .with_context(|| format!("failed to remove {}", config.root_dir.display()))?;
@@ -222,7 +194,7 @@ async fn reset_cache(config: GruntConfig<DemoHostState>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cache_info(config: GruntConfig<DemoHostState>) -> Result<ExitCode> {
+async fn cache_info(config: grunt::Config<DemoHostState>) -> Result<ExitCode> {
     let grunt = Grunt::new(config).await?;
     let (count, bytes) = grunt.cache_stats()?;
     println!("artifacts: {count}");
@@ -230,17 +202,45 @@ async fn cache_info(config: GruntConfig<DemoHostState>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn api_docs_cmd(config: GruntConfig<DemoHostState>) -> Result<ExitCode> {
+async fn api_docs_cmd(config: grunt::Config<DemoHostState>) -> Result<ExitCode> {
     let grunt = Grunt::new(config).await?;
     let docs = grunt.api_docs().await?;
     print!("{}", docs.render());
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_error(err: GruntError) -> ExitCode {
+fn print_error(err: grunt::Error) -> ExitCode {
     eprintln!("{}", err.to_text());
     match err.disposition() {
-        GruntErrorDisposition::ScriptFeedback => ExitCode::from(2),
-        GruntErrorDisposition::HostFatal => ExitCode::from(1),
+        ErrorDisposition::ScriptFeedback => ExitCode::from(2),
+        ErrorDisposition::HostFatal => ExitCode::from(1),
+    }
+}
+
+async fn run_cli() -> Result<ExitCode> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Run { script_file } => {
+            run_script(demo_config(cli.root_dir, cli.no_warmup), &script_file).await
+        }
+        Commands::Cache {
+            command: CacheCommand::Reset,
+        } => reset_cache(demo_config(cli.root_dir, cli.no_warmup)).await,
+        Commands::Cache {
+            command: CacheCommand::Info,
+        } => cache_info(demo_config(cli.root_dir, cli.no_warmup)).await,
+        Commands::ApiDocs => api_docs_cmd(demo_config(cli.root_dir, cli.no_warmup)).await,
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run_cli().await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("host_error: {err:#}");
+            ExitCode::from(1)
+        }
     }
 }

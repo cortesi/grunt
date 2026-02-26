@@ -10,7 +10,7 @@ use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::config::WasiPolicy;
-use crate::error::GruntError;
+use crate::error::Error;
 use crate::host::HostRegistry;
 
 /// Resource limiter implementation.
@@ -111,7 +111,7 @@ pub fn build_store<S>(
     max_table_elements: u32,
     execution_timeout: Duration,
     epoch_interval: Duration,
-) -> Result<Store<StoreData<S>>, GruntError>
+) -> Result<Store<StoreData<S>>, Error>
 where
     S: Send + Sync + 'static,
 {
@@ -129,7 +129,7 @@ where
         builder
             .preopened_dir(path, "/", DirPerms::READ, FilePerms::READ)
             .map_err(|err| {
-                GruntError::internal(format!("failed to preopen path {}: {err}", path.display()))
+                Error::internal(format!("failed to preopen path {}: {err}", path.display()))
             })?;
     }
 

@@ -6,7 +6,7 @@ use indexmap::IndexMap;
 use wasmtime::Engine;
 use wasmtime::component::{Component, InstancePre, Linker};
 
-use crate::error::GruntError;
+use crate::error::Error;
 use crate::vault::store::StoreData;
 
 /// Shared in-memory component cache.
@@ -55,7 +55,7 @@ impl<S: Send + Sync + 'static> ComponentCache<S> {
         engine: Engine,
         linker: Arc<Linker<StoreData<S>>>,
         bytes: Vec<u8>,
-    ) -> Result<Arc<InstancePre<StoreData<S>>>, GruntError> {
+    ) -> Result<Arc<InstancePre<StoreData<S>>>, Error> {
         if let Some(existing) = self.inner.lock().expect("cache lock").get(&key) {
             return Ok(existing.clone());
         }
@@ -64,10 +64,10 @@ impl<S: Send + Sync + 'static> ComponentCache<S> {
         let max_entries = self.max_entries;
         tokio::task::spawn_blocking(move || {
             let component = Component::new(&engine, &bytes).map_err(|err| {
-                GruntError::internal(format!("failed to deserialize component: {err}"))
+                Error::internal(format!("failed to deserialize component: {err}"))
             })?;
             let instance_pre = Arc::new(linker.instantiate_pre(&component).map_err(|err| {
-                GruntError::internal(format!("failed to pre-instantiate component: {err}"))
+                Error::internal(format!("failed to pre-instantiate component: {err}"))
             })?);
             let mut cache = inner.lock().expect("cache lock");
             if cache.len() >= max_entries {
@@ -77,7 +77,7 @@ impl<S: Send + Sync + 'static> ComponentCache<S> {
             Ok(instance_pre)
         })
         .await
-        .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))?
+        .map_err(|err| Error::internal(format!("spawn_blocking failed: {err}")))?
     }
 
     /// Drop one component from in-memory cache.

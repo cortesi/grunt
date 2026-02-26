@@ -4,7 +4,7 @@ mod common;
 
 use tempfile::tempdir;
 
-use grunt::{CompileReport, Grunt, GruntError};
+use grunt::{CompileReport, Error, Grunt};
 
 async fn compile_error_report(source: String) -> CompileReport {
     let root = tempdir().expect("tempdir");
@@ -12,7 +12,7 @@ async fn compile_error_report(source: String) -> CompileReport {
         .await
         .expect("new grunt");
     match grunt.prepare(source).await {
-        Err(GruntError::CompileError(report)) => report,
+        Err(Error::CompileError(report)) => report,
         Err(err) => panic!("expected compile error, got {err}"),
         Ok(_) => panic!("expected compile error"),
     }

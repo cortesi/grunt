@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::host::HostApi;
 
 /// Top-level configuration for a `Grunt` instance.
-pub struct GruntConfig<S> {
+pub struct Config<S> {
     /// Directory containing persistent Grunt state.
     pub root_dir: PathBuf,
     /// Maximum number of concurrent build jobs.
@@ -40,7 +40,7 @@ pub struct GruntConfig<S> {
     pub skip_warmup: bool,
 }
 
-impl<S: Send + Sync + 'static> GruntConfig<S> {
+impl<S: Send + Sync + 'static> Config<S> {
     /// Create a configuration with required fields and spec defaults.
     pub fn new(root_dir: PathBuf, template: TemplateSpec, host: Box<dyn HostApi<S>>) -> Self {
         Self {
@@ -52,7 +52,7 @@ impl<S: Send + Sync + 'static> GruntConfig<S> {
     }
 }
 
-impl<S: Send + Sync + 'static> Default for GruntConfig<S> {
+impl<S: Send + Sync + 'static> Default for Config<S> {
     fn default() -> Self {
         Self {
             root_dir: PathBuf::from("./grunt_data"),
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn defaults_are_strict() {
-        let cfg = GruntConfig::<()>::new(PathBuf::from("."), TemplateSpec::default(), Box::new(()));
+        let cfg = Config::<()>::new(PathBuf::from("."), TemplateSpec::default(), Box::new(()));
         assert!(cfg.template.compile_policy.forbid_unsafe);
     }
 

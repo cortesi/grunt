@@ -6,10 +6,10 @@ use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use syn::visit::Visit;
 
 use crate::config::CompilePolicy;
-use crate::error::GruntError;
+use crate::error::Error;
 
 /// Validate source according to compile policy.
-pub fn validate_source(source: &str, policy: &CompilePolicy) -> Result<(), GruntError> {
+pub fn validate_source(source: &str, policy: &CompilePolicy) -> Result<(), Error> {
     let tokens: TokenStream = match source.parse() {
         Ok(tokens) => tokens,
         Err(_) => return Ok(()),
@@ -43,7 +43,7 @@ pub fn validate_source(source: &str, policy: &CompilePolicy) -> Result<(), Grunt
 }
 
 struct ModValidator {
-    errors: Vec<GruntError>,
+    errors: Vec<Error>,
 }
 
 impl<'ast> Visit<'ast> for ModValidator {
@@ -51,7 +51,7 @@ impl<'ast> Visit<'ast> for ModValidator {
         for attr in &i.attrs {
             if attr.path().is_ident("path") {
                 let line = i.mod_token.span.start().line as u32;
-                self.errors.push(GruntError::synthetic_compile_error(
+                self.errors.push(Error::synthetic_compile_error(
                     "`#[path]` on modules is not allowed",
                     line,
                 ));
@@ -60,7 +60,7 @@ impl<'ast> Visit<'ast> for ModValidator {
 
         if i.content.is_none() {
             let line = i.mod_token.span.start().line as u32;
-            self.errors.push(GruntError::synthetic_compile_error(
+            self.errors.push(Error::synthetic_compile_error(
                 "external module declarations are not allowed",
                 line,
             ));
@@ -74,7 +74,7 @@ fn scan_tokens(
     tokens: TokenStream,
     policy: &CompilePolicy,
     banned_macros: &BTreeSet<&str>,
-) -> Result<(), GruntError> {
+) -> Result<(), Error> {
     let mut iter = tokens.into_iter().peekable();
     while let Some(token) = iter.next() {
         match token {
@@ -82,7 +82,7 @@ fn scan_tokens(
                 let line = ident.span().start().line as u32;
 
                 if policy.forbid_unsafe && ident == "unsafe" {
-                    return Err(GruntError::synthetic_compile_error(
+                    return Err(Error::synthetic_compile_error(
                         "`unsafe` is forbidden by compile policy",
                         line,
                     ));
@@ -92,7 +92,7 @@ fn scan_tokens(
                     && punct.as_char() == '!'
                     && banned_macros.contains(ident.to_string().as_str())
                 {
-                    return Err(GruntError::synthetic_compile_error(
+                    return Err(Error::synthetic_compile_error(
                         format!("macro `{ident}!` is forbidden"),
                         line,
                     ));
@@ -112,7 +112,7 @@ fn scan_group(
     group: Group,
     policy: &CompilePolicy,
     banned_macros: &BTreeSet<&str>,
-) -> Result<(), GruntError> {
+) -> Result<(), Error> {
     if group.delimiter() != Delimiter::None {
         scan_tokens(group.stream(), policy, banned_macros)?;
     }

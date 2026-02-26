@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::config::{DependencySource, TemplateSpec};
-use crate::error::GruntError;
+use crate::error::Error;
 
 /// Internal WIT world used by Grunt.
 pub const GRUNT_RUNTIME_WIT: &str = include_str!("../../wit/grunt-runtime.wit");
@@ -83,55 +83,54 @@ pub fn generate_template(
     spec: &TemplateSpec,
     dest_dir: &Path,
     grunt_guest_path: &Path,
-) -> Result<(), GruntError> {
+) -> Result<(), Error> {
     if dest_dir.exists() {
         fs::remove_dir_all(dest_dir)
-            .map_err(|err| GruntError::internal(format!("failed to remove old template: {err}")))?;
+            .map_err(|err| Error::internal(format!("failed to remove old template: {err}")))?;
     }
 
     fs::create_dir_all(dest_dir.join("src"))
-        .map_err(|err| GruntError::internal(format!("failed to create template src dir: {err}")))?;
+        .map_err(|err| Error::internal(format!("failed to create template src dir: {err}")))?;
     fs::create_dir_all(dest_dir.join("wit"))
-        .map_err(|err| GruntError::internal(format!("failed to create template wit dir: {err}")))?;
-    fs::create_dir_all(dest_dir.join(".cargo")).map_err(|err| {
-        GruntError::internal(format!("failed to create template cargo dir: {err}"))
-    })?;
+        .map_err(|err| Error::internal(format!("failed to create template wit dir: {err}")))?;
+    fs::create_dir_all(dest_dir.join(".cargo"))
+        .map_err(|err| Error::internal(format!("failed to create template cargo dir: {err}")))?;
 
     fs::write(
         dest_dir.join("Cargo.toml"),
         render_cargo_toml(spec, grunt_guest_path),
     )
-    .map_err(|err| GruntError::internal(format!("failed to write Cargo.toml: {err}")))?;
+    .map_err(|err| Error::internal(format!("failed to write Cargo.toml: {err}")))?;
 
     fs::write(dest_dir.join("src/lib.rs"), render_lib_rs(spec))
-        .map_err(|err| GruntError::internal(format!("failed to write src/lib.rs: {err}")))?;
+        .map_err(|err| Error::internal(format!("failed to write src/lib.rs: {err}")))?;
 
     fs::write(dest_dir.join("src/prelude.rs"), render_prelude_rs(spec))
-        .map_err(|err| GruntError::internal(format!("failed to write src/prelude.rs: {err}")))?;
+        .map_err(|err| Error::internal(format!("failed to write src/prelude.rs: {err}")))?;
 
     fs::write(
         dest_dir.join("src/script.rs"),
         "// script placeholder\nuse prelude::*;\n\n#[main]\nfn execute() -> Result<(), String> {\n    Ok(())\n}\n",
     )
     .map_err(|err| {
-        GruntError::internal(format!("failed to write src/script.rs: {err}"))
+        Error::internal(format!("failed to write src/script.rs: {err}"))
     })?;
 
     fs::write(dest_dir.join("wit/grunt-runtime.wit"), GRUNT_RUNTIME_WIT)
-        .map_err(|err| GruntError::internal(format!("failed to write wit file: {err}")))?;
+        .map_err(|err| Error::internal(format!("failed to write wit file: {err}")))?;
 
     for helper in generated_helpers(spec) {
         let path = dest_dir.join(&helper.relative_path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
-                GruntError::internal(format!(
+                Error::internal(format!(
                     "failed to create helper parent dir {}: {err}",
                     parent.display()
                 ))
             })?;
         }
         fs::write(&path, &helper.source).map_err(|err| {
-            GruntError::internal(format!("failed to write helper {}: {err}", path.display()))
+            Error::internal(format!("failed to write helper {}: {err}", path.display()))
         })?;
     }
 
@@ -140,9 +139,8 @@ pub fn generate_template(
     } else {
         ""
     };
-    fs::write(dest_dir.join(".cargo/config.toml"), cargo_config).map_err(|err| {
-        GruntError::internal(format!("failed to write .cargo/config.toml: {err}"))
-    })?;
+    fs::write(dest_dir.join(".cargo/config.toml"), cargo_config)
+        .map_err(|err| Error::internal(format!("failed to write .cargo/config.toml: {err}")))?;
 
     generate_lockfile(dest_dir)
 }
@@ -245,21 +243,19 @@ fn helper_modules(spec: &TemplateSpec) -> BTreeSet<String> {
         .collect()
 }
 
-fn generate_lockfile(dest_dir: &Path) -> Result<(), GruntError> {
+fn generate_lockfile(dest_dir: &Path) -> Result<(), Error> {
     let manifest = dest_dir.join("Cargo.toml");
     let output = Command::new("cargo")
         .arg("generate-lockfile")
         .arg("--manifest-path")
         .arg(&manifest)
         .output()
-        .map_err(|err| {
-            GruntError::internal(format!("failed to run cargo generate-lockfile: {err}"))
-        })?;
+        .map_err(|err| Error::internal(format!("failed to run cargo generate-lockfile: {err}")))?;
 
     if output.status.success() {
         Ok(())
     } else {
-        Err(GruntError::internal(format!(
+        Err(Error::internal(format!(
             "cargo generate-lockfile failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )))

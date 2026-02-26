@@ -191,7 +191,7 @@ impl std::error::Error for StrError {}
 /// Classification for how an integrator should route an error.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum GruntErrorDisposition {
+pub enum ErrorDisposition {
     /// Script-level feedback suitable for an LLM authoring loop.
     ScriptFeedback,
     /// Host-level failure that should be handled by the integrator.
@@ -201,7 +201,7 @@ pub enum GruntErrorDisposition {
 /// Top-level error type returned by Grunt.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum GruntError {
+pub enum Error {
     /// Compilation failed.
     #[error("compile error ({} errors, {} warnings)", .0.summary.errors, .0.summary.warnings)]
     CompileError(CompileReport),
@@ -224,7 +224,7 @@ pub enum GruntError {
     Internal(Box<dyn std::error::Error + Send + Sync + 'static>),
 }
 
-impl GruntError {
+impl Error {
     /// Create an `Internal` error from a string message.
     pub(crate) fn internal(msg: impl Into<String>) -> Self {
         Self::Internal(Box::new(StrError(msg.into())))
@@ -279,12 +279,12 @@ impl GruntError {
     }
 
     /// Return how this error should be handled by an integrator.
-    pub fn disposition(&self) -> GruntErrorDisposition {
+    pub fn disposition(&self) -> ErrorDisposition {
         match self {
             Self::CompileError(_) | Self::GuestError(_) | Self::Trap { .. } | Self::Timeout => {
-                GruntErrorDisposition::ScriptFeedback
+                ErrorDisposition::ScriptFeedback
             }
-            Self::Internal(_) => GruntErrorDisposition::HostFatal,
+            Self::Internal(_) => ErrorDisposition::HostFatal,
         }
     }
 
@@ -306,7 +306,7 @@ impl GruntError {
 
     /// Return text only for script-feedback errors.
     pub fn script_feedback_text(&self) -> Option<String> {
-        (self.disposition() == GruntErrorDisposition::ScriptFeedback).then(|| self.to_text())
+        (self.disposition() == ErrorDisposition::ScriptFeedback).then(|| self.to_text())
     }
 }
 
@@ -529,19 +529,19 @@ mod tests {
 
     #[test]
     fn grunt_error_disposition_routes_internal_as_fatal() {
-        let compile = GruntError::synthetic_compile_error("bad", 3);
-        assert_eq!(compile.disposition(), GruntErrorDisposition::ScriptFeedback);
+        let compile = Error::synthetic_compile_error("bad", 3);
+        assert_eq!(compile.disposition(), ErrorDisposition::ScriptFeedback);
         assert!(compile.script_feedback_text().is_some());
 
-        let internal = GruntError::internal("disk failure");
-        assert_eq!(internal.disposition(), GruntErrorDisposition::HostFatal);
+        let internal = Error::internal("disk failure");
+        assert_eq!(internal.disposition(), ErrorDisposition::HostFatal);
         assert!(internal.script_feedback_text().is_none());
         assert!(internal.to_text().contains("host_fatal"));
     }
 
     #[test]
     fn trap_text_extracts_location_hint() {
-        let err = GruntError::Trap {
+        let err = Error::Trap {
             message: "panic at src/script.rs:12:9".to_owned(),
             captured_stderr: String::new(),
         };

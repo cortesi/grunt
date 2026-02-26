@@ -2,7 +2,7 @@
 #![allow(missing_docs)]
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use grunt::{Grunt, GruntConfig, TemplateSpec, WasiPolicy};
+use grunt::{Config, Grunt, TemplateSpec, WasiPolicy};
 use tempfile::tempdir;
 
 fn bench_cold_build(c: &mut Criterion) {
@@ -10,7 +10,7 @@ fn bench_cold_build(c: &mut Criterion) {
     c.bench_function("cold_build_prepare", |b| {
         b.iter(|| {
             let root = tempdir().expect("tempdir");
-            let mut config: GruntConfig<()> = GruntConfig::new(
+            let mut config: Config<()> = Config::new(
                 root.path().to_path_buf(),
                 TemplateSpec::default(),
                 Box::new(()),
@@ -27,7 +27,7 @@ fn bench_cold_build(c: &mut Criterion) {
 fn bench_warm_build(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let root = tempdir().expect("tempdir");
-    let mut config: GruntConfig<()> = GruntConfig::new(
+    let mut config: Config<()> = Config::new(
         root.path().to_path_buf(),
         TemplateSpec::default(),
         Box::new(()),
@@ -49,7 +49,7 @@ fn bench_warm_build(c: &mut Criterion) {
 fn bench_cache_hit(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let root = tempdir().expect("tempdir");
-    let mut config: GruntConfig<()> = GruntConfig::new(
+    let mut config: Config<()> = Config::new(
         root.path().to_path_buf(),
         TemplateSpec::default(),
         Box::new(()),
@@ -74,7 +74,7 @@ fn bench_cache_hit(c: &mut Criterion) {
 fn bench_execution(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let root = tempdir().expect("tempdir");
-    let mut config: GruntConfig<()> = GruntConfig::new(
+    let mut config: Config<()> = Config::new(
         root.path().to_path_buf(),
         TemplateSpec::default(),
         Box::new(()),

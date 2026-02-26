@@ -10,7 +10,7 @@ use wasmtime_wasi::p2::add_to_linker_async;
 
 use crate::codex;
 use crate::config::WasiPolicy;
-use crate::error::GruntError;
+use crate::error::Error;
 use crate::forge::cache::ArtifactCache;
 use crate::host::HostRegistry;
 use crate::vault::cache::ComponentCache;
@@ -25,7 +25,7 @@ async fn resolve_instance_pre<S>(
     artifact_cache: &ArtifactCache,
     linker: Arc<Linker<StoreData<S>>>,
     script_id: [u8; 32],
-) -> Result<Arc<wasmtime::component::InstancePre<StoreData<S>>>, GruntError>
+) -> Result<Arc<wasmtime::component::InstancePre<StoreData<S>>>, Error>
 where
     S: Send + Sync + 'static,
 {
@@ -36,10 +36,10 @@ where
     let cache = artifact_cache.clone();
     let lookup_result = tokio::task::spawn_blocking(move || cache.lookup(script_id))
         .await
-        .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))?;
+        .map_err(|err| Error::internal(format!("spawn_blocking failed: {err}")))?;
 
     let Some((component_bytes, _warnings)) = lookup_result? else {
-        return Err(GruntError::internal(format!(
+        return Err(Error::internal(format!(
             "artifact not found for script {}",
             hex::encode(script_id)
         )));
@@ -70,7 +70,7 @@ pub async fn execute_component<S, Req, Res>(
     max_memory_bytes: usize,
     max_table_elements: u32,
     epoch_interval: Duration,
-) -> Result<Res, GruntError>
+) -> Result<Res, Error>
 where
     S: Send + Sync + 'static,
     Req: serde::Serialize,
@@ -99,23 +99,23 @@ where
     )?;
 
     let payload = codex::encode(&req)
-        .map_err(|err| GruntError::internal(format!("request encode failed: {err}")))?;
+        .map_err(|err| Error::internal(format!("request encode failed: {err}")))?;
 
     let instance = instance_pre
         .instantiate_async(&mut store)
         .await
-        .map_err(|err| GruntError::internal(format!("instantiation failed: {err}")))?;
+        .map_err(|err| Error::internal(format!("instantiation failed: {err}")))?;
 
     let execute = instance
         .get_typed_func::<(Vec<u8>,), (Result<Vec<u8>, Vec<u8>>,)>(&mut store, "execute")
-        .map_err(|err| GruntError::internal(format!("export lookup failed: {err}")))?;
+        .map_err(|err| Error::internal(format!("export lookup failed: {err}")))?;
 
     let call_result = execute.call_async(&mut store, (payload,)).await;
 
     match call_result {
         Ok((Ok(bytes),)) => {
             let result = codex::decode::<Res>(&bytes)
-                .map_err(|err| GruntError::internal(format!("response decode failed: {err}")));
+                .map_err(|err| Error::internal(format!("response decode failed: {err}")));
             tracing::info!(
                 result = if result.is_ok() { "success" } else { "host_error" },
                 duration_ms = execute_start.elapsed().as_millis() as u64,
@@ -131,7 +131,7 @@ where
                 script_id = %hex::encode(script_id),
                 "grunt.execute.duration_ms"
             );
-            Err(GruntError::GuestError(bytes))
+            Err(Error::GuestError(bytes))
         }
         Err(err) => {
             let stderr = String::from_utf8_lossy(&store.data().stderr.contents()).into_owned();
@@ -149,7 +149,7 @@ where
                     script_id = %hex::encode(script_id),
                     "grunt.execute.duration_ms"
                 );
-                Err(GruntError::Timeout)
+                Err(Error::Timeout)
             } else {
                 tracing::info!(
                     counter_increment = 1_u64,
@@ -162,7 +162,7 @@ where
                     script_id = %hex::encode(script_id),
                     "grunt.execute.duration_ms"
                 );
-                Err(GruntError::Trap {
+                Err(Error::Trap {
                     message,
                     captured_stderr: stderr,
                 })
@@ -171,19 +171,17 @@ where
     }
 }
 
-pub(crate) fn build_linker<S>(
-    engine_runtime: &EngineRuntime,
-) -> Result<Linker<StoreData<S>>, GruntError>
+pub(crate) fn build_linker<S>(engine_runtime: &EngineRuntime) -> Result<Linker<StoreData<S>>, Error>
 where
     S: Send + Sync + 'static,
 {
     let mut linker = Linker::new(engine_runtime.engine());
     add_to_linker_async(&mut linker)
-        .map_err(|err| GruntError::internal(format!("add wasi linker failed: {err}")))?;
+        .map_err(|err| Error::internal(format!("add wasi linker failed: {err}")))?;
 
     linker
         .instance("grunt:runtime/host")
-        .map_err(|err| GruntError::internal(format!("linker host instance failed: {err}")))?
+        .map_err(|err| Error::internal(format!("linker host instance failed: {err}")))?
         .func_wrap_async(
             "call",
             move |mut store: StoreContextMut<'_, StoreData<S>>,
@@ -194,7 +192,7 @@ where
                 })
             },
         )
-        .map_err(|err| GruntError::internal(format!("linker call registration failed: {err}")))?;
+        .map_err(|err| Error::internal(format!("linker call registration failed: {err}")))?;
 
     Ok(linker)
 }

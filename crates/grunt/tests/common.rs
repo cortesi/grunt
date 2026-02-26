@@ -5,13 +5,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use grunt::{GruntConfig, HostApi, TemplateSpec, WasiPolicy};
+use grunt::{Config, HostApi, TemplateSpec, WasiPolicy};
 
 pub fn test_config_with_host<S: Send + Sync + 'static>(
     root_dir: PathBuf,
     host: Box<dyn HostApi<S>>,
-) -> GruntConfig<S> {
-    let mut config = GruntConfig::new(root_dir, TemplateSpec::default(), host);
+) -> Config<S> {
+    let mut config = Config::new(root_dir, TemplateSpec::default(), host);
     config.skip_warmup = true;
     config.execution_timeout = Duration::from_secs(2);
     config.max_memory_bytes = 32 * 1024 * 1024;
@@ -20,7 +20,7 @@ pub fn test_config_with_host<S: Send + Sync + 'static>(
     config
 }
 
-pub fn test_config(root_dir: PathBuf) -> GruntConfig<()> {
+pub fn test_config(root_dir: PathBuf) -> Config<()> {
     test_config_with_host(root_dir, Box::new(()))
 }
 

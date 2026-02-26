@@ -12,8 +12,8 @@ use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio::time::{Duration, MissedTickBehavior};
 
-use crate::config::{ExecuteLimits, GruntConfig, WorkspaceMode};
-use crate::error::{Diagnostic, GruntError, ToolchainInfo};
+use crate::config::{Config, ExecuteLimits, WorkspaceMode};
+use crate::error::{Diagnostic, Error, ToolchainInfo};
 use crate::forge::cache::ArtifactCache;
 use crate::forge::compile::compile_workspace;
 use crate::forge::pool::{FixedWorkspacePool, OwnedSlot, SharedSource};
@@ -32,7 +32,7 @@ enum WorkspacePoolState {
 }
 
 impl WorkspacePoolState {
-    async fn acquire(&self) -> Result<OwnedSlot, GruntError> {
+    async fn acquire(&self) -> Result<OwnedSlot, Error> {
         match self {
             Self::Fixed(pool) => pool.acquire().await,
             Self::Shared(shared) => Ok(shared.acquire().await),
@@ -41,7 +41,7 @@ impl WorkspacePoolState {
 }
 
 struct RuntimeState<S: Send + Sync + 'static> {
-    config: Arc<GruntConfig<S>>,
+    config: Arc<Config<S>>,
     revision: [u8; 32],
     revision_hex: String,
     auto_host_declarations: String,
@@ -152,14 +152,13 @@ pub struct Grunt<S: Send + Sync + 'static> {
 
 impl<S: Send + Sync + 'static> Grunt<S> {
     /// Initialize a Grunt instance.
-    pub async fn new(config: GruntConfig<S>) -> Result<Self, GruntError> {
+    pub async fn new(config: Config<S>) -> Result<Self, Error> {
         fs::create_dir_all(&config.root_dir)
-            .map_err(|err| GruntError::internal(format!("failed to create root_dir: {err}")))?;
+            .map_err(|err| Error::internal(format!("failed to create root_dir: {err}")))?;
         fs::create_dir_all(config.root_dir.join("cache"))
-            .map_err(|err| GruntError::internal(format!("failed to create cache dir: {err}")))?;
-        fs::create_dir_all(config.root_dir.join("workspace")).map_err(|err| {
-            GruntError::internal(format!("failed to create workspace dir: {err}"))
-        })?;
+            .map_err(|err| Error::internal(format!("failed to create cache dir: {err}")))?;
+        fs::create_dir_all(config.root_dir.join("workspace"))
+            .map_err(|err| Error::internal(format!("failed to create workspace dir: {err}")))?;
 
         let toolchain = check_toolchain().await?;
 
@@ -170,13 +169,13 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             .write(true)
             .open(&lock_path)
             .map_err(|err| {
-                GruntError::internal(format!(
+                Error::internal(format!(
                     "failed to open lock file {}: {err}",
                     lock_path.display()
                 ))
             })?;
         lock_file.try_lock_exclusive().map_err(|err| {
-            GruntError::internal(format!(
+            Error::internal(format!(
                 "failed to acquire lock file {} (another process may be using this root_dir): {err}",
                 lock_path.display()
             ))
@@ -193,14 +192,12 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         let grunt_guest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../grunt-guest")
             .canonicalize()
-            .map_err(|err| {
-                GruntError::internal(format!("failed to resolve grunt-guest path: {err}"))
-            })?;
+            .map_err(|err| Error::internal(format!("failed to resolve grunt-guest path: {err}")))?;
 
         if marker_value.as_deref() != Some(revision_hex.as_str()) || !template_dir.exists() {
             template::generate_template(&config.template, &template_dir, &grunt_guest_path)?;
             fs::write(&startup_marker, &revision_hex).map_err(|err| {
-                GruntError::internal(format!(
+                Error::internal(format!(
                     "failed to write startup marker {}: {err}",
                     startup_marker.display()
                 ))
@@ -269,7 +266,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
     }
 
     /// Return `(artifact_count, total_bytes)` for the on-disk artifact cache.
-    pub fn cache_stats(&self) -> Result<(u64, u64), GruntError> {
+    pub fn cache_stats(&self) -> Result<(u64, u64), Error> {
         self.runtime.cache.stats()
     }
 
@@ -279,7 +276,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
     /// - Host function signatures generated from registered host functions.
     /// - Direct script-visible dependency crate names with resolved versions.
     /// - Unified helper/prelude API surface generated via Ruskel.
-    pub async fn api_docs(&self) -> Result<crate::apidocs::ApiDocs, GruntError> {
+    pub async fn api_docs(&self) -> Result<crate::apidocs::ApiDocs, Error> {
         use crate::apidocs::{ApiDocs, DependencyDoc};
 
         let host_functions = self.runtime.host_registry.render_script_host_docs();
@@ -301,7 +298,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             resolve_template_dependencies(&manifest_path, &allowed_packages)
         })
         .await
-        .map_err(|e| GruntError::internal(format!("spawn_blocking failed: {e}")))??;
+        .map_err(|e| Error::internal(format!("spawn_blocking failed: {e}")))??;
         let dependencies = dependencies
             .into_iter()
             .map(|dep| DependencyDoc {
@@ -315,7 +312,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         let script_surface =
             tokio::task::spawn_blocking(move || render_template_script_surface(&template_dir))
                 .await
-                .map_err(|e| GruntError::internal(format!("spawn_blocking failed: {e}")))??;
+                .map_err(|e| Error::internal(format!("spawn_blocking failed: {e}")))??;
 
         Ok(ApiDocs {
             script_contract: self.runtime.script_contract.clone(),
@@ -326,10 +323,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
     }
 
     /// Compile a script or return a cache hit.
-    pub async fn prepare(
-        &self,
-        source: impl Into<String>,
-    ) -> Result<CompiledScript<S>, GruntError> {
+    pub async fn prepare(&self, source: impl Into<String>) -> Result<CompiledScript<S>, Error> {
         let source = source.into();
         let source = inject_script_prelude(&source, &self.runtime.auto_host_declarations);
         let build_start = Instant::now();
@@ -341,7 +335,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         let cache_key_clone = cache_key;
         let lookup_result = tokio::task::spawn_blocking(move || cache.lookup(cache_key_clone))
             .await
-            .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("spawn_blocking failed: {err}")))?;
 
         if let Some((component_bytes, warnings)) = lookup_result? {
             let component_hash: [u8; 32] = Sha256::digest(&component_bytes).into();
@@ -365,7 +359,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         tokio::fs::write(&script_path, &source)
             .await
             .map_err(|err| {
-                GruntError::internal(format!(
+                Error::internal(format!(
                     "failed to write script source to {}: {err}",
                     script_path.display()
                 ))
@@ -409,7 +403,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             )
         })
         .await
-        .map_err(|err| GruntError::internal(format!("spawn_blocking failed: {err}")))??;
+        .map_err(|err| Error::internal(format!("spawn_blocking failed: {err}")))??;
 
         tracing::info!(
             phase = "build",
@@ -461,7 +455,7 @@ where
     Res: serde::de::DeserializeOwned,
 {
     /// Execute with default limits.
-    pub async fn execute(&self, req: Req, host_state: S) -> Result<Res, GruntError> {
+    pub async fn execute(&self, req: Req, host_state: S) -> Result<Res, Error> {
         self.execute_with_limits(req, host_state, ExecuteLimits::default())
             .await
     }
@@ -472,7 +466,7 @@ where
         req: Req,
         host_state: S,
         limits: ExecuteLimits,
-    ) -> Result<Res, GruntError> {
+    ) -> Result<Res, Error> {
         let timeout = limits
             .execution_timeout
             .unwrap_or(self.runtime.config.execution_timeout)
@@ -501,13 +495,13 @@ where
     }
 }
 
-async fn check_toolchain() -> Result<ToolchainInfo, GruntError> {
+async fn check_toolchain() -> Result<ToolchainInfo, Error> {
     let rustc = command_stdout("rustc", &["--version"]).await?;
     let cargo = command_stdout("cargo", &["--version"]).await?;
 
     let targets = command_stdout("rustup", &["target", "list", "--installed"]).await?;
     if !targets.lines().any(|line| line.trim() == "wasm32-wasip2") {
-        return Err(GruntError::internal(
+        return Err(Error::internal(
             "wasm32-wasip2 target missing; run: rustup target add wasm32-wasip2".to_string(),
         ));
     }
@@ -515,7 +509,7 @@ async fn check_toolchain() -> Result<ToolchainInfo, GruntError> {
     Ok(ToolchainInfo { rustc, cargo })
 }
 
-fn build_target_dir<S>(config: &GruntConfig<S>, revision_hex: &str) -> Result<PathBuf, GruntError> {
+fn build_target_dir<S>(config: &Config<S>, revision_hex: &str) -> Result<PathBuf, Error> {
     let target_dir = match config.workspace_mode {
         WorkspaceMode::FixedPool => std::env::temp_dir()
             .join("grunt")
@@ -524,7 +518,7 @@ fn build_target_dir<S>(config: &GruntConfig<S>, revision_hex: &str) -> Result<Pa
         WorkspaceMode::SharedSource => config.root_dir.join("workspace/target"),
     };
     fs::create_dir_all(&target_dir).map_err(|err| {
-        GruntError::internal(format!(
+        Error::internal(format!(
             "failed to create cargo target dir {}: {err}",
             target_dir.display()
         ))
@@ -532,7 +526,7 @@ fn build_target_dir<S>(config: &GruntConfig<S>, revision_hex: &str) -> Result<Pa
     Ok(target_dir)
 }
 
-async fn cargo_fetch(template_dir: &Path) -> Result<(), GruntError> {
+async fn cargo_fetch(template_dir: &Path) -> Result<(), Error> {
     let manifest = template_dir.join("Cargo.toml");
     let output = Command::new("cargo")
         .arg("fetch")
@@ -540,29 +534,29 @@ async fn cargo_fetch(template_dir: &Path) -> Result<(), GruntError> {
         .arg(&manifest)
         .output()
         .await
-        .map_err(|err| GruntError::internal(format!("failed to run cargo fetch: {err}")))?;
+        .map_err(|err| Error::internal(format!("failed to run cargo fetch: {err}")))?;
 
     if output.status.success() {
         Ok(())
     } else {
-        Err(GruntError::internal(format!(
+        Err(Error::internal(format!(
             "cargo fetch failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )))
     }
 }
 
-async fn command_stdout(program: &str, args: &[&str]) -> Result<String, GruntError> {
+async fn command_stdout(program: &str, args: &[&str]) -> Result<String, Error> {
     let output = Command::new(program)
         .args(args)
         .output()
         .await
-        .map_err(|err| GruntError::internal(format!("failed to run `{program}`: {err}")))?;
+        .map_err(|err| Error::internal(format!("failed to run `{program}`: {err}")))?;
 
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
-        Err(GruntError::internal(format!(
+        Err(Error::internal(format!(
             "`{program}` failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )))
@@ -579,26 +573,26 @@ struct ResolvedTemplateDependency {
 fn resolve_template_dependencies(
     manifest_path: &Path,
     allowed_packages: &HashSet<String>,
-) -> Result<Vec<ResolvedTemplateDependency>, GruntError> {
+) -> Result<Vec<ResolvedTemplateDependency>, Error> {
     let mut command = cargo_metadata::MetadataCommand::new();
     command.manifest_path(manifest_path);
     command.other_options(vec!["--locked".to_owned()]);
 
     let metadata = command
         .exec()
-        .map_err(|err| GruntError::internal(format!("cargo metadata failed: {err}")))?;
+        .map_err(|err| Error::internal(format!("cargo metadata failed: {err}")))?;
     let root_package = metadata
         .root_package()
-        .ok_or_else(|| GruntError::internal("metadata missing root package".to_owned()))?;
+        .ok_or_else(|| Error::internal("metadata missing root package".to_owned()))?;
     let resolve = metadata
         .resolve
         .as_ref()
-        .ok_or_else(|| GruntError::internal("metadata missing resolve graph".to_owned()))?;
+        .ok_or_else(|| Error::internal("metadata missing resolve graph".to_owned()))?;
     let root_node = resolve
         .nodes
         .iter()
         .find(|node| node.id == root_package.id)
-        .ok_or_else(|| GruntError::internal("metadata missing root dependency node".to_owned()))?;
+        .ok_or_else(|| Error::internal("metadata missing root dependency node".to_owned()))?;
 
     let packages_by_id = metadata
         .packages
@@ -634,7 +628,7 @@ fn resolve_template_dependencies(
             continue;
         };
         let package = packages_by_id.get(&node_dep.pkg).ok_or_else(|| {
-            GruntError::internal(format!(
+            Error::internal(format!(
                 "metadata missing package for dependency '{dep_decl_name}'"
             ))
         })?;
@@ -650,15 +644,15 @@ fn resolve_template_dependencies(
 }
 
 fn build_host_registry<S: Send + Sync + 'static>(
-    config: &GruntConfig<S>,
-) -> Result<(HostRegistry<S>, String, String), GruntError> {
+    config: &Config<S>,
+) -> Result<(HostRegistry<S>, String, String), Error> {
     let mut host_registry = HostRegistry::new();
     config
         .host
         .register(&mut host_registry)
-        .map_err(|err| GruntError::internal(format!("host registration failed: {err}")))?;
+        .map_err(|err| Error::internal(format!("host registration failed: {err}")))?;
     let script_contract = host_registry.render_script_contract().ok_or_else(|| {
-        GruntError::internal(
+        Error::internal(
             "host must register script entrypoint contract via HostRegistry::register_script_entrypoint",
         )
     })?;
@@ -698,7 +692,7 @@ fn inject_script_prelude(source: &str, host_declarations: &str) -> String {
     out
 }
 
-fn render_template_script_surface(template_dir: &Path) -> Result<Option<String>, GruntError> {
+fn render_template_script_surface(template_dir: &Path) -> Result<Option<String>, Error> {
     let target = template_dir.to_string_lossy().into_owned();
     let ruskel = libruskel::Ruskel::new()
         .with_offline(true)
@@ -706,12 +700,10 @@ fn render_template_script_surface(template_dir: &Path) -> Result<Option<String>,
         .with_frontmatter(false);
     let rendered = ruskel
         .render(&target, false, false, Vec::new(), false)
-        .map_err(|err| {
-            GruntError::internal(format!("failed to render ruskel helper docs: {err}"))
-        })?;
+        .map_err(|err| Error::internal(format!("failed to render ruskel helper docs: {err}")))?;
 
     crate::apidocs::unified_script_surface_from_ruskel(&rendered)
-        .map_err(|err| GruntError::internal(format!("failed to parse ruskel output: {err}")))
+        .map_err(|err| Error::internal(format!("failed to parse ruskel output: {err}")))
 }
 
 fn compute_cache_key(source: &str, revision: [u8; 32]) -> [u8; 32] {
@@ -750,15 +742,15 @@ fn spawn_gc_task<S: Send + Sync + 'static>(
 
 fn cleanup_stale_revisions<S: Send + Sync + 'static>(
     runtime: &Arc<RuntimeState<S>>,
-) -> Result<(), GruntError> {
+) -> Result<(), Error> {
     let pool_root = runtime.config.root_dir.join("workspace").join("pool");
 
     if pool_root.exists() {
         for entry in fs::read_dir(&pool_root)
-            .map_err(|err| GruntError::internal(format!("failed to scan pool root: {err}")))?
+            .map_err(|err| Error::internal(format!("failed to scan pool root: {err}")))?
         {
-            let entry = entry
-                .map_err(|err| GruntError::internal(format!("pool root entry error: {err}")))?;
+            let entry =
+                entry.map_err(|err| Error::internal(format!("pool root entry error: {err}")))?;
             let path = entry.path();
             if !path.is_dir() {
                 continue;

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use tracing::info;
 
-use crate::error::{Diagnostic, GruntError};
+use crate::error::{Diagnostic, Error};
 
 const WARNINGS_JSON: TableDefinition<&[u8], &str> = TableDefinition::new("warnings_json");
 const REVISION_BY_KEY: TableDefinition<&[u8], &[u8]> = TableDefinition::new("revision_by_key");
@@ -26,29 +26,22 @@ pub struct ArtifactCache {
 
 impl ArtifactCache {
     /// Open/create cache rooted at `cache_root`.
-    pub fn new(
-        cache_root: &Path,
-        max_bytes: u64,
-        ttl: Option<Duration>,
-    ) -> Result<Self, GruntError> {
+    pub fn new(cache_root: &Path, max_bytes: u64, ttl: Option<Duration>) -> Result<Self, Error> {
         fs::create_dir_all(cache_root)
-            .map_err(|err| GruntError::internal(format!("failed to create cache dir: {err}")))?;
+            .map_err(|err| Error::internal(format!("failed to create cache dir: {err}")))?;
         let artifacts_dir = cache_root.join("artifacts");
-        fs::create_dir_all(&artifacts_dir).map_err(|err| {
-            GruntError::internal(format!("failed to create artifacts dir: {err}"))
-        })?;
+        fs::create_dir_all(&artifacts_dir)
+            .map_err(|err| Error::internal(format!("failed to create artifacts dir: {err}")))?;
 
         cleanup_tmp_files(&artifacts_dir)?;
 
         let db_path = cache_root.join("index.redb");
         let db = if db_path.exists() {
-            Database::open(&db_path).map_err(|err| {
-                GruntError::internal(format!("failed to open redb database: {err}"))
-            })?
+            Database::open(&db_path)
+                .map_err(|err| Error::internal(format!("failed to open redb database: {err}")))?
         } else {
-            Database::create(&db_path).map_err(|err| {
-                GruntError::internal(format!("failed to create redb database: {err}"))
-            })?
+            Database::create(&db_path)
+                .map_err(|err| Error::internal(format!("failed to create redb database: {err}")))?
         };
 
         let cache = Self {
@@ -62,7 +55,7 @@ impl ArtifactCache {
     }
 
     /// Lookup artifact bytes and warnings.
-    pub fn lookup(&self, key: [u8; 32]) -> Result<Option<(Vec<u8>, Vec<Diagnostic>)>, GruntError> {
+    pub fn lookup(&self, key: [u8; 32]) -> Result<Option<(Vec<u8>, Vec<Diagnostic>)>, Error> {
         let now = now_unix_secs();
 
         // All redb reads live in this block so that `read_txn` and its
@@ -72,14 +65,14 @@ impl ArtifactCache {
             let read_txn = self
                 .db
                 .begin_read()
-                .map_err(|err| GruntError::internal(format!("redb read txn failed: {err}")))?;
-            let revisions = read_txn.open_table(REVISION_BY_KEY).map_err(|err| {
-                GruntError::internal(format!("open revisions table failed: {err}"))
-            })?;
+                .map_err(|err| Error::internal(format!("redb read txn failed: {err}")))?;
+            let revisions = read_txn
+                .open_table(REVISION_BY_KEY)
+                .map_err(|err| Error::internal(format!("open revisions table failed: {err}")))?;
 
             if revisions
                 .get(key.as_slice())
-                .map_err(|err| GruntError::internal(format!("lookup failed: {err}")))?
+                .map_err(|err| Error::internal(format!("lookup failed: {err}")))?
                 .is_none()
             {
                 None
@@ -87,11 +80,12 @@ impl ArtifactCache {
                 let expired = if let Some(ttl) = self.ttl {
                     let ttl_secs = ttl.as_secs();
                     let access_table = read_txn.open_table(ACCESS_LOG).map_err(|err| {
-                        GruntError::internal(format!("open access table failed: {err}"))
+                        Error::internal(format!("open access table failed: {err}"))
                     })?;
-                    if let Some(access_guard) = access_table.get(key.as_slice()).map_err(|err| {
-                        GruntError::internal(format!("access lookup failed: {err}"))
-                    })? {
+                    if let Some(access_guard) = access_table
+                        .get(key.as_slice())
+                        .map_err(|err| Error::internal(format!("access lookup failed: {err}")))?
+                    {
                         now.saturating_sub(access_guard.value()) > ttl_secs
                     } else {
                         false
@@ -102,16 +96,12 @@ impl ArtifactCache {
 
                 let warnings = if let Some(warnings_guard) = read_txn
                     .open_table(WARNINGS_JSON)
-                    .map_err(|err| {
-                        GruntError::internal(format!("open warnings table failed: {err}"))
-                    })?
+                    .map_err(|err| Error::internal(format!("open warnings table failed: {err}")))?
                     .get(key.as_slice())
-                    .map_err(|err| GruntError::internal(format!("warnings lookup failed: {err}")))?
+                    .map_err(|err| Error::internal(format!("warnings lookup failed: {err}")))?
                 {
                     serde_json::from_str::<Vec<Diagnostic>>(warnings_guard.value()).map_err(
-                        |err| {
-                            GruntError::internal(format!("failed to decode warnings json: {err}"))
-                        },
+                        |err| Error::internal(format!("failed to decode warnings json: {err}")),
                     )?
                 } else {
                     Vec::new()
@@ -138,7 +128,7 @@ impl ArtifactCache {
 
         let artifact_path = self.artifact_path(key);
         let artifact_bytes = fs::read(&artifact_path).map_err(|err| {
-            GruntError::internal(format!(
+            Error::internal(format!(
                 "artifact file missing at {}: {err}",
                 artifact_path.display()
             ))
@@ -157,13 +147,13 @@ impl ArtifactCache {
         revision: [u8; 32],
         artifact: &[u8],
         warnings: &[Diagnostic],
-    ) -> Result<(), GruntError> {
+    ) -> Result<(), Error> {
         self.evict_for_size(artifact.len() as u64)?;
 
         let artifact_path = self.artifact_path(key);
         if let Some(parent) = artifact_path.parent() {
             fs::create_dir_all(parent).map_err(|err| {
-                GruntError::internal(format!("failed to create artifact parent: {err}"))
+                Error::internal(format!("failed to create artifact parent: {err}"))
             })?;
         }
 
@@ -171,72 +161,71 @@ impl ArtifactCache {
         fs::write(&tmp_path, artifact)
             .and_then(|_| fs::rename(&tmp_path, &artifact_path))
             .map_err(|err| {
-                GruntError::internal(format!("failed to atomically write artifact: {err}"))
+                Error::internal(format!("failed to atomically write artifact: {err}"))
             })?;
 
-        let warnings_json = serde_json::to_string(warnings).map_err(|err| {
-            GruntError::internal(format!("failed to encode warnings json: {err}"))
-        })?;
+        let warnings_json = serde_json::to_string(warnings)
+            .map_err(|err| Error::internal(format!("failed to encode warnings json: {err}")))?;
 
         let now = now_unix_secs();
 
         let write_txn = self
             .db
             .begin_write()
-            .map_err(|err| GruntError::internal(format!("redb write txn failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("redb write txn failed: {err}")))?;
         {
-            let mut warnings_table = write_txn.open_table(WARNINGS_JSON).map_err(|err| {
-                GruntError::internal(format!("open warnings table failed: {err}"))
-            })?;
-            let mut revisions = write_txn.open_table(REVISION_BY_KEY).map_err(|err| {
-                GruntError::internal(format!("open revisions table failed: {err}"))
-            })?;
+            let mut warnings_table = write_txn
+                .open_table(WARNINGS_JSON)
+                .map_err(|err| Error::internal(format!("open warnings table failed: {err}")))?;
+            let mut revisions = write_txn
+                .open_table(REVISION_BY_KEY)
+                .map_err(|err| Error::internal(format!("open revisions table failed: {err}")))?;
             let mut access = write_txn
                 .open_table(ACCESS_LOG)
-                .map_err(|err| GruntError::internal(format!("open access table failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("open access table failed: {err}")))?;
             let mut sizes = write_txn
                 .open_table(SIZE_BY_KEY)
-                .map_err(|err| GruntError::internal(format!("open sizes table failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("open sizes table failed: {err}")))?;
 
             warnings_table
                 .insert(key.as_slice(), warnings_json.as_str())
-                .map_err(|err| GruntError::internal(format!("warnings insert failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("warnings insert failed: {err}")))?;
             revisions
                 .insert(key.as_slice(), revision.as_slice())
-                .map_err(|err| GruntError::internal(format!("revision insert failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("revision insert failed: {err}")))?;
             access
                 .insert(key.as_slice(), &now)
-                .map_err(|err| GruntError::internal(format!("access insert failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("access insert failed: {err}")))?;
             sizes
                 .insert(key.as_slice(), &(artifact.len() as u64))
-                .map_err(|err| GruntError::internal(format!("size insert failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("size insert failed: {err}")))?;
         }
         write_txn
             .commit()
-            .map_err(|err| GruntError::internal(format!("redb commit failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("redb commit failed: {err}")))?;
 
         Ok(())
     }
 
     /// Delete a key from cache.
-    pub fn remove_key(&self, key: [u8; 32]) -> Result<(), GruntError> {
+    pub fn remove_key(&self, key: [u8; 32]) -> Result<(), Error> {
         let write_txn = self
             .db
             .begin_write()
-            .map_err(|err| GruntError::internal(format!("redb write txn failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("redb write txn failed: {err}")))?;
         {
-            let mut warnings_table = write_txn.open_table(WARNINGS_JSON).map_err(|err| {
-                GruntError::internal(format!("open warnings table failed: {err}"))
-            })?;
-            let mut revisions = write_txn.open_table(REVISION_BY_KEY).map_err(|err| {
-                GruntError::internal(format!("open revisions table failed: {err}"))
-            })?;
+            let mut warnings_table = write_txn
+                .open_table(WARNINGS_JSON)
+                .map_err(|err| Error::internal(format!("open warnings table failed: {err}")))?;
+            let mut revisions = write_txn
+                .open_table(REVISION_BY_KEY)
+                .map_err(|err| Error::internal(format!("open revisions table failed: {err}")))?;
             let mut access = write_txn
                 .open_table(ACCESS_LOG)
-                .map_err(|err| GruntError::internal(format!("open access table failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("open access table failed: {err}")))?;
             let mut sizes = write_txn
                 .open_table(SIZE_BY_KEY)
-                .map_err(|err| GruntError::internal(format!("open sizes table failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("open sizes table failed: {err}")))?;
 
             let _ = warnings_table.remove(key.as_slice());
             let _ = revisions.remove(key.as_slice());
@@ -246,7 +235,7 @@ impl ArtifactCache {
 
         write_txn
             .commit()
-            .map_err(|err| GruntError::internal(format!("redb commit failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("redb commit failed: {err}")))?;
 
         let _ = fs::remove_file(self.artifact_path(key));
         Ok(())
@@ -256,22 +245,22 @@ impl ArtifactCache {
     pub fn stale_keys_for_revision(
         &self,
         current_revision: [u8; 32],
-    ) -> Result<Vec<[u8; 32]>, GruntError> {
+    ) -> Result<Vec<[u8; 32]>, Error> {
         let read_txn = self
             .db
             .begin_read()
-            .map_err(|err| GruntError::internal(format!("redb read txn failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("redb read txn failed: {err}")))?;
         let table = read_txn
             .open_table(REVISION_BY_KEY)
-            .map_err(|err| GruntError::internal(format!("open revisions table failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("open revisions table failed: {err}")))?;
 
         let mut stale = Vec::new();
         for row in table
             .iter()
-            .map_err(|err| GruntError::internal(format!("iterate revisions failed: {err}")))?
+            .map_err(|err| Error::internal(format!("iterate revisions failed: {err}")))?
         {
             let (key, value) =
-                row.map_err(|err| GruntError::internal(format!("revision row error: {err}")))?;
+                row.map_err(|err| Error::internal(format!("revision row error: {err}")))?;
             let key_bytes = key.value();
             let revision = value.value();
             if revision != current_revision.as_slice() && key_bytes.len() == 32 {
@@ -285,73 +274,72 @@ impl ArtifactCache {
     }
 
     /// Return artifact count and total bytes.
-    pub fn stats(&self) -> Result<(u64, u64), GruntError> {
+    pub fn stats(&self) -> Result<(u64, u64), Error> {
         let read_txn = self
             .db
             .begin_read()
-            .map_err(|err| GruntError::internal(format!("redb read txn failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("redb read txn failed: {err}")))?;
         let sizes = read_txn
             .open_table(SIZE_BY_KEY)
-            .map_err(|err| GruntError::internal(format!("open sizes table failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("open sizes table failed: {err}")))?;
         let mut count = 0_u64;
         let mut total = 0_u64;
         for row in sizes
             .iter()
-            .map_err(|err| GruntError::internal(format!("iterate sizes failed: {err}")))?
+            .map_err(|err| Error::internal(format!("iterate sizes failed: {err}")))?
         {
-            let (_, size) =
-                row.map_err(|err| GruntError::internal(format!("size row error: {err}")))?;
+            let (_, size) = row.map_err(|err| Error::internal(format!("size row error: {err}")))?;
             count += 1;
             total += size.value();
         }
         Ok((count, total))
     }
 
-    fn ensure_tables(&self) -> Result<(), GruntError> {
+    fn ensure_tables(&self) -> Result<(), Error> {
         let write_txn = self
             .db
             .begin_write()
-            .map_err(|err| GruntError::internal(format!("redb write txn failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("redb write txn failed: {err}")))?;
         {
-            let _ = write_txn.open_table(WARNINGS_JSON).map_err(|err| {
-                GruntError::internal(format!("open warnings table failed: {err}"))
-            })?;
-            let _ = write_txn.open_table(REVISION_BY_KEY).map_err(|err| {
-                GruntError::internal(format!("open revisions table failed: {err}"))
-            })?;
+            let _ = write_txn
+                .open_table(WARNINGS_JSON)
+                .map_err(|err| Error::internal(format!("open warnings table failed: {err}")))?;
+            let _ = write_txn
+                .open_table(REVISION_BY_KEY)
+                .map_err(|err| Error::internal(format!("open revisions table failed: {err}")))?;
             let _ = write_txn
                 .open_table(ACCESS_LOG)
-                .map_err(|err| GruntError::internal(format!("open access table failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("open access table failed: {err}")))?;
             let _ = write_txn
                 .open_table(SIZE_BY_KEY)
-                .map_err(|err| GruntError::internal(format!("open sizes table failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("open sizes table failed: {err}")))?;
         }
         write_txn
             .commit()
-            .map_err(|err| GruntError::internal(format!("redb commit failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("redb commit failed: {err}")))?;
         Ok(())
     }
 
-    fn touch_access(&self, key: [u8; 32], now: u64) -> Result<(), GruntError> {
+    fn touch_access(&self, key: [u8; 32], now: u64) -> Result<(), Error> {
         let write_txn = self
             .db
             .begin_write()
-            .map_err(|err| GruntError::internal(format!("redb write txn failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("redb write txn failed: {err}")))?;
         {
             let mut access = write_txn
                 .open_table(ACCESS_LOG)
-                .map_err(|err| GruntError::internal(format!("open access table failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("open access table failed: {err}")))?;
             access
                 .insert(key.as_slice(), &now)
-                .map_err(|err| GruntError::internal(format!("access update failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("access update failed: {err}")))?;
         }
         write_txn
             .commit()
-            .map_err(|err| GruntError::internal(format!("redb commit failed: {err}")))?;
+            .map_err(|err| Error::internal(format!("redb commit failed: {err}")))?;
         Ok(())
     }
 
-    fn evict_for_size(&self, incoming_size: u64) -> Result<(), GruntError> {
+    fn evict_for_size(&self, incoming_size: u64) -> Result<(), Error> {
         let (count, total) = self.stats()?;
         if count == 0 || total.saturating_add(incoming_size) <= self.max_bytes {
             return Ok(());
@@ -364,21 +352,21 @@ impl ArtifactCache {
             let read_txn = self
                 .db
                 .begin_read()
-                .map_err(|err| GruntError::internal(format!("redb read txn failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("redb read txn failed: {err}")))?;
             let access = read_txn
                 .open_table(ACCESS_LOG)
-                .map_err(|err| GruntError::internal(format!("open access table failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("open access table failed: {err}")))?;
             let sizes = read_txn
                 .open_table(SIZE_BY_KEY)
-                .map_err(|err| GruntError::internal(format!("open sizes table failed: {err}")))?;
+                .map_err(|err| Error::internal(format!("open sizes table failed: {err}")))?;
 
             let mut entries = Vec::new();
             for row in access
                 .iter()
-                .map_err(|err| GruntError::internal(format!("iterate access failed: {err}")))?
+                .map_err(|err| Error::internal(format!("iterate access failed: {err}")))?
             {
                 let (key, access_time) =
-                    row.map_err(|err| GruntError::internal(format!("access row error: {err}")))?;
+                    row.map_err(|err| Error::internal(format!("access row error: {err}")))?;
                 let key_bytes = key.value();
                 if key_bytes.len() != 32 {
                     continue;
@@ -387,7 +375,7 @@ impl ArtifactCache {
                 key_arr.copy_from_slice(key_bytes);
                 let size = sizes
                     .get(key_bytes)
-                    .map_err(|err| GruntError::internal(format!("size lookup failed: {err}")))?
+                    .map_err(|err| Error::internal(format!("size lookup failed: {err}")))?
                     .map(|value| value.value())
                     .unwrap_or(0);
                 entries.push((key_arr, access_time.value(), size));
@@ -428,7 +416,7 @@ impl ArtifactCache {
     }
 }
 
-fn cleanup_tmp_files(root: &Path) -> Result<(), GruntError> {
+fn cleanup_tmp_files(root: &Path) -> Result<(), Error> {
     if !root.exists() {
         return Ok(());
     }
@@ -445,17 +433,16 @@ fn cleanup_tmp_files(root: &Path) -> Result<(), GruntError> {
     Ok(())
 }
 
-fn walk(root: &Path) -> Result<Vec<PathBuf>, GruntError> {
+fn walk(root: &Path) -> Result<Vec<PathBuf>, Error> {
     let mut out = Vec::new();
     if !root.exists() {
         return Ok(out);
     }
 
-    for entry in fs::read_dir(root)
-        .map_err(|err| GruntError::internal(format!("walk read_dir failed: {err}")))?
+    for entry in
+        fs::read_dir(root).map_err(|err| Error::internal(format!("walk read_dir failed: {err}")))?
     {
-        let entry =
-            entry.map_err(|err| GruntError::internal(format!("walk entry failed: {err}")))?;
+        let entry = entry.map_err(|err| Error::internal(format!("walk entry failed: {err}")))?;
         let path = entry.path();
         if path.is_dir() {
             out.extend(walk(&path)?);

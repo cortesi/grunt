@@ -4,9 +4,7 @@
 //!
 //! Run with: cargo test -p grunt --test `api_docs` -- --ignored
 
-use grunt::{
-    Dependency, DependencySource, Grunt, GruntConfig, HostApi, HostRegistry, TemplateSpec,
-};
+use grunt::{Config, Dependency, DependencySource, Grunt, HostApi, HostRegistry, TemplateSpec};
 
 #[tokio::test]
 #[ignore = "integration test that may fetch dependencies"]
@@ -21,7 +19,7 @@ async fn api_docs_renders_crates_io_dep() {
         }],
         ..Default::default()
     };
-    let config = GruntConfig::<()>::new(tmp.path().to_path_buf(), template, Box::new(()));
+    let config = Config::<()>::new(tmp.path().to_path_buf(), template, Box::new(()));
     let grunt = Grunt::new(config).await.expect("grunt init");
 
     let docs = grunt.api_docs().await.expect("api_docs");
@@ -74,7 +72,7 @@ async fn api_docs_includes_host_docs_and_unified_surface() {
             "pub fn helper_label(input: &str) -> String { input.to_owned() }",
         )
         .build();
-    let config = GruntConfig::<()>::new(tmp.path().to_path_buf(), template, Box::new(MyApi));
+    let config = Config::<()>::new(tmp.path().to_path_buf(), template, Box::new(MyApi));
     let grunt = Grunt::new(config).await.expect("grunt init");
 
     let docs = grunt.api_docs().await.expect("api_docs");
@@ -122,7 +120,7 @@ async fn api_docs_git_dep_emits_note() {
         }],
         ..Default::default()
     };
-    let config = GruntConfig::<()>::new(tmp.path().to_path_buf(), template, Box::new(()));
+    let config = Config::<()>::new(tmp.path().to_path_buf(), template, Box::new(()));
     // Note: Grunt::new() will try cargo fetch which may fail for a fake git dep.
     // We test the api_docs behavior for git deps differently - by checking the note format.
     // If grunt init fails due to the fake dep, skip gracefully.

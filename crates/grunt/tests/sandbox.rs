@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use tempfile::tempdir;
 
-use grunt::{Grunt, GruntError};
+use grunt::{Error, Grunt};
 
 async fn run_script(
     source: String,
     timeout: Duration,
     max_memory_bytes: usize,
-) -> Result<(), GruntError> {
+) -> Result<(), Error> {
     let root = tempdir().expect("tempdir");
     let mut config = common::test_config(root.path().to_path_buf());
     config.execution_timeout = timeout;
@@ -37,10 +37,7 @@ fn execute() -> Result<(), String> {
     );
     let result = run_script(source, Duration::from_millis(200), 32 * 1024 * 1024).await;
     assert!(
-        matches!(
-            result,
-            Err(GruntError::Timeout) | Err(GruntError::Trap { .. })
-        ),
+        matches!(result, Err(Error::Timeout) | Err(Error::Trap { .. })),
         "result: {result:?}"
     );
 }
@@ -59,10 +56,7 @@ fn execute() -> Result<(), String> {
     );
     let result = run_script(source, Duration::from_secs(2), 2 * 1024 * 1024).await;
     assert!(
-        matches!(
-            result,
-            Err(GruntError::Trap { .. }) | Err(GruntError::Timeout)
-        ),
+        matches!(result, Err(Error::Trap { .. }) | Err(Error::Timeout)),
         "result: {result:?}"
     );
 }
@@ -103,7 +97,7 @@ fn execute() -> Result<(), String> {
     );
     let result = run_script(source, Duration::from_secs(2), 32 * 1024 * 1024).await;
     match result {
-        Err(GruntError::Trap {
+        Err(Error::Trap {
             message: _,
             captured_stderr,
         }) => {
@@ -130,7 +124,7 @@ fn execute() -> Result<(), String> {
     );
     let result = run_script(source, Duration::from_secs(2), 32 * 1024 * 1024).await;
     match result {
-        Err(GruntError::Trap {
+        Err(Error::Trap {
             captured_stderr, ..
         }) => {
             assert_eq!(captured_stderr.len(), 65_536);
@@ -156,10 +150,7 @@ fn execute() -> Result<(), String> {
     );
     let result = run_script(source, Duration::from_secs(2), 32 * 1024 * 1024).await;
     assert!(
-        matches!(
-            result,
-            Err(GruntError::Trap { .. }) | Err(GruntError::Timeout)
-        ),
+        matches!(result, Err(Error::Trap { .. }) | Err(Error::Timeout)),
         "result: {result:?}"
     );
 }

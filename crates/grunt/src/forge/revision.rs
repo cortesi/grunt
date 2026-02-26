@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-use crate::config::{DependencySource, GruntConfig};
-use crate::error::GruntError;
+use crate::config::{Config, DependencySource};
+use crate::error::Error;
 use crate::forge::template::generated_helpers;
 
 /// Compute the deterministic template revision digest.
-pub fn compute<S>(config: &GruntConfig<S>, rustc_version: &str) -> Result<[u8; 32], GruntError> {
+pub fn compute<S>(config: &Config<S>, rustc_version: &str) -> Result<[u8; 32], Error> {
     let mut hasher = Sha256::new();
 
     feed_str(&mut hasher, env!("CARGO_PKG_VERSION"));
@@ -65,7 +65,7 @@ fn feed_bytes(hasher: &mut Sha256, value: &[u8]) {
     hasher.update(value);
 }
 
-fn fingerprint_path_dependency(path: &Path) -> Result<[u8; 32], GruntError> {
+fn fingerprint_path_dependency(path: &Path) -> Result<[u8; 32], Error> {
     let mut files = Vec::new();
     let mut visited = BTreeSet::new();
     collect_files(path, &mut visited, &mut files)?;
@@ -74,7 +74,7 @@ fn fingerprint_path_dependency(path: &Path) -> Result<[u8; 32], GruntError> {
     let mut hasher = Sha256::new();
     for file in files {
         let content = fs::read(&file)
-            .map_err(|e| GruntError::internal(format!("failed to read {}: {e}", file.display())))?;
+            .map_err(|e| Error::internal(format!("failed to read {}: {e}", file.display())))?;
         let mut entry = Sha256::new();
         entry.update(file.to_string_lossy().as_bytes());
         entry.update(&content);
@@ -89,13 +89,12 @@ fn collect_files(
     path: &Path,
     visited_dirs: &mut BTreeSet<PathBuf>,
     out: &mut Vec<PathBuf>,
-) -> Result<(), GruntError> {
-    let canonical = path.canonicalize().map_err(|e| {
-        GruntError::internal(format!("failed to canonicalize {}: {e}", path.display()))
-    })?;
-    let metadata = fs::metadata(&canonical).map_err(|e| {
-        GruntError::internal(format!("failed to stat {}: {e}", canonical.display()))
-    })?;
+) -> Result<(), Error> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| Error::internal(format!("failed to canonicalize {}: {e}", path.display())))?;
+    let metadata = fs::metadata(&canonical)
+        .map_err(|e| Error::internal(format!("failed to stat {}: {e}", canonical.display())))?;
     if metadata.is_file() {
         out.push(canonical);
         return Ok(());
@@ -105,11 +104,11 @@ fn collect_files(
         return Ok(());
     }
 
-    for entry in fs::read_dir(&canonical).map_err(|e| {
-        GruntError::internal(format!("failed to read dir {}: {e}", canonical.display()))
-    })? {
+    for entry in fs::read_dir(&canonical)
+        .map_err(|e| Error::internal(format!("failed to read dir {}: {e}", canonical.display())))?
+    {
         let entry = entry.map_err(|e| {
-            GruntError::internal(format!("dir entry error in {}: {e}", canonical.display()))
+            Error::internal(format!("dir entry error in {}: {e}", canonical.display()))
         })?;
         let child = entry.path();
 
@@ -120,13 +119,13 @@ fn collect_files(
         }
 
         if fs::metadata(&child)
-            .map_err(|e| GruntError::internal(format!("failed to stat {}: {e}", child.display())))?
+            .map_err(|e| Error::internal(format!("failed to stat {}: {e}", child.display())))?
             .is_dir()
         {
             collect_files(&child, visited_dirs, out)?;
         } else {
             out.push(child.canonicalize().map_err(|e| {
-                GruntError::internal(format!("failed to canonicalize {}: {e}", child.display()))
+                Error::internal(format!("failed to canonicalize {}: {e}", child.display()))
             })?);
         }
     }
@@ -137,13 +136,13 @@ fn collect_files(
 #[cfg(test)]
 mod tests {
     use crate::config::{
-        CompilePolicy, Dependency, DependencySource, GruntConfig, TemplateHelper, TemplateSpec,
+        CompilePolicy, Config, Dependency, DependencySource, TemplateHelper, TemplateSpec,
     };
 
     use super::compute;
 
-    fn config() -> GruntConfig<()> {
-        GruntConfig::new(
+    fn config() -> Config<()> {
+        Config::new(
             std::path::PathBuf::from("."),
             TemplateSpec {
                 dependencies: vec![Dependency {
