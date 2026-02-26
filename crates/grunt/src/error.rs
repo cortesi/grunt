@@ -1,5 +1,8 @@
 //! Error and diagnostic model.
 
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+
 use serde::{Deserialize, Serialize};
 
 use crate::codex;
@@ -43,6 +46,31 @@ impl CompileReport {
 
         serde_json::to_string_pretty(&payload)
             .unwrap_or_else(|_| "{\"status\":\"compile_error\"}".to_owned())
+    }
+
+    /// Render a plain-text compile report suitable for LLM feedback.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "script_feedback");
+        let _ = writeln!(out, "compile_error");
+        let _ = writeln!(
+            out,
+            "summary: {} error(s), {} warning(s)",
+            self.summary.errors, self.summary.warnings
+        );
+
+        if self.diagnostics.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "(no diagnostics)");
+            return out.trim_end().to_owned();
+        }
+
+        for diagnostic in &self.diagnostics {
+            let _ = writeln!(out);
+            let _ = write!(out, "{}", render_diagnostic_text(diagnostic));
+        }
+
+        out.trim_end().to_owned()
     }
 }
 
@@ -105,6 +133,17 @@ pub enum DiagnosticLevel {
     Help,
 }
 
+impl DiagnosticLevel {
+    fn as_text(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warning => "warning",
+            Self::Note => "note",
+            Self::Help => "help",
+        }
+    }
+}
+
 /// Summary counters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticSummary {
@@ -148,6 +187,16 @@ impl std::fmt::Display for StrError {
 }
 
 impl std::error::Error for StrError {}
+
+/// Classification for how an integrator should route an error.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum GruntErrorDisposition {
+    /// Script-level feedback suitable for an LLM authoring loop.
+    ScriptFeedback,
+    /// Host-level failure that should be handled by the integrator.
+    HostFatal,
+}
 
 /// Top-level error type returned by Grunt.
 #[derive(Debug, thiserror::Error)]
@@ -228,6 +277,160 @@ impl GruntError {
             _ => None,
         }
     }
+
+    /// Return how this error should be handled by an integrator.
+    pub fn disposition(&self) -> GruntErrorDisposition {
+        match self {
+            Self::CompileError(_) | Self::GuestError(_) | Self::Trap { .. } | Self::Timeout => {
+                GruntErrorDisposition::ScriptFeedback
+            }
+            Self::Internal(_) => GruntErrorDisposition::HostFatal,
+        }
+    }
+
+    /// Render a plain-text representation suitable for logs and LLM feedback loops.
+    pub fn to_text(&self) -> String {
+        match self {
+            Self::CompileError(report) => report.to_text(),
+            Self::GuestError(bytes) => render_guest_error_text(bytes),
+            Self::Trap {
+                message,
+                captured_stderr,
+            } => render_trap_text(message, captured_stderr),
+            Self::Timeout => {
+                "script_feedback\ntimeout\nexecution timed out while running script".to_owned()
+            }
+            Self::Internal(err) => format!("host_fatal\ninternal_error\n{err:#}"),
+        }
+    }
+
+    /// Return text only for script-feedback errors.
+    pub fn script_feedback_text(&self) -> Option<String> {
+        (self.disposition() == GruntErrorDisposition::ScriptFeedback).then(|| self.to_text())
+    }
+}
+
+fn render_diagnostic_text(diagnostic: &Diagnostic) -> String {
+    let mut out = String::new();
+    if let Some(code) = &diagnostic.code {
+        let _ = writeln!(
+            out,
+            "{}[{code}]: {}",
+            diagnostic.level.as_text(),
+            diagnostic.message
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{}: {}",
+            diagnostic.level.as_text(),
+            diagnostic.message
+        );
+    }
+
+    if diagnostic.spans.is_empty() {
+        return out.trim_end().to_owned();
+    }
+
+    for span in &diagnostic.spans {
+        let kind = if span.is_primary {
+            "primary"
+        } else {
+            "related"
+        };
+        let _ = writeln!(
+            out,
+            "  {kind} at {}:{}:{}-{}:{}",
+            span.file, span.line_start, span.column_start, span.line_end, span.column_end
+        );
+        if let Some(label) = &span.label {
+            let _ = writeln!(out, "    label: {}", label.trim());
+        }
+        if let Some(frame) = &span.code_frame {
+            let _ = writeln!(out, "    context:");
+            for line in &frame.lines {
+                let _ = writeln!(out, "      {}", line.trim_end());
+            }
+        }
+    }
+
+    out.trim_end().to_owned()
+}
+
+fn render_guest_error_text(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "script_feedback");
+    let _ = writeln!(out, "guest_error");
+    match codex::decode::<String>(bytes) {
+        Ok(message) => {
+            let _ = writeln!(out, "message: {}", message.trim());
+            append_location_hints(&mut out, &message);
+        }
+        Err(err) => {
+            let _ = writeln!(
+                out,
+                "message: failed to decode guest error as String: {err}"
+            );
+            let _ = writeln!(out, "raw_error_bytes: {}", bytes.len());
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn render_trap_text(message: &str, captured_stderr: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "script_feedback");
+    let _ = writeln!(out, "trap");
+    let _ = writeln!(out, "message: {}", message.trim());
+    append_location_hints(&mut out, message);
+
+    if !captured_stderr.trim().is_empty() {
+        let _ = writeln!(out, "stderr:");
+        for line in captured_stderr.lines() {
+            let _ = writeln!(out, "  {}", line.trim_end());
+        }
+        append_location_hints(&mut out, captured_stderr);
+    }
+
+    out.trim_end().to_owned()
+}
+
+fn append_location_hints(out: &mut String, text: &str) {
+    let locations = extract_source_locations(text);
+    if locations.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "location_hints:");
+    for location in locations {
+        let _ = writeln!(out, "  - {location}");
+    }
+}
+
+fn extract_source_locations(text: &str) -> Vec<String> {
+    let mut locations = BTreeSet::new();
+    for token in text.split_whitespace() {
+        let token = token.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '"' | '\''
+            )
+        });
+        if let Some(location) = parse_source_location(token) {
+            locations.insert(location);
+        }
+    }
+    locations.into_iter().collect()
+}
+
+fn parse_source_location(token: &str) -> Option<String> {
+    let mut parts = token.rsplitn(3, ':');
+    let col = parts.next()?.parse::<u32>().ok()?;
+    let line = parts.next()?.parse::<u32>().ok()?;
+    let file = parts.next()?;
+    if line == 0 || col == 0 || !file.contains(".rs") {
+        return None;
+    }
+    Some(format!("{file}:{line}:{col}"))
 }
 
 #[cfg(test)]
@@ -274,5 +477,77 @@ mod tests {
         let json: Value = serde_json::from_str(&text).expect("valid json");
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["summary"]["errors"], 1);
+    }
+
+    #[test]
+    fn compile_report_text_includes_locations_and_context() {
+        let report = CompileReport {
+            schema_version: 1,
+            toolchain: ToolchainInfo {
+                rustc: "rustc 1".to_owned(),
+                cargo: "cargo 1".to_owned(),
+            },
+            diagnostics: vec![Diagnostic {
+                level: DiagnosticLevel::Error,
+                code: Some("E0308".to_owned()),
+                message: "mismatched types".to_owned(),
+                spans: vec![DiagnosticSpan {
+                    file: "src/script.rs".to_owned(),
+                    line_start: 7,
+                    column_start: 5,
+                    line_end: 7,
+                    column_end: 18,
+                    label: Some("expected `u32`".to_owned()),
+                    is_primary: true,
+                    code_frame: Some(CodeFrame {
+                        start_line: 6,
+                        lines: vec![
+                            "6 | let x = 1;".to_owned(),
+                            "7 | let y: u32 = \"no\";".to_owned(),
+                        ],
+                    }),
+                }],
+                rendered: None,
+            }],
+            summary: DiagnosticSummary {
+                errors: 1,
+                warnings: 0,
+            },
+            raw: RawOutput {
+                stderr: String::new(),
+                stdout: String::new(),
+            },
+        };
+
+        let text = report.to_text();
+        assert!(text.contains("compile_error"));
+        assert!(text.contains("error[E0308]"));
+        assert!(text.contains("src/script.rs:7:5-7:18"));
+        assert!(text.contains("context:"));
+        assert!(text.contains("7 | let y: u32 = \"no\";"));
+    }
+
+    #[test]
+    fn grunt_error_disposition_routes_internal_as_fatal() {
+        let compile = GruntError::synthetic_compile_error("bad", 3);
+        assert_eq!(compile.disposition(), GruntErrorDisposition::ScriptFeedback);
+        assert!(compile.script_feedback_text().is_some());
+
+        let internal = GruntError::internal("disk failure");
+        assert_eq!(internal.disposition(), GruntErrorDisposition::HostFatal);
+        assert!(internal.script_feedback_text().is_none());
+        assert!(internal.to_text().contains("host_fatal"));
+    }
+
+    #[test]
+    fn trap_text_extracts_location_hint() {
+        let err = GruntError::Trap {
+            message: "panic at src/script.rs:12:9".to_owned(),
+            captured_stderr: String::new(),
+        };
+        let text = err.to_text();
+        assert!(text.contains("trap"));
+        assert!(text.contains("location_hints"));
+        assert!(text.contains("src/script.rs:12:9"));
     }
 }

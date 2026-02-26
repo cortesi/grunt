@@ -16,7 +16,7 @@ pub use config::{
 };
 pub use error::{
     CodeFrame, CompileReport, DecodeError, Diagnostic, DiagnosticLevel, DiagnosticSpan,
-    DiagnosticSummary, GruntError, RawOutput, ToolchainInfo,
+    DiagnosticSummary, GruntError, GruntErrorDisposition, RawOutput, ToolchainInfo,
 };
 pub use host::{HostApi, HostRegistry};
 pub use runtime::{CompiledScript, Grunt, PreparedScript, ScriptId};

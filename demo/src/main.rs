@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use grunt::{
-    Dependency, DependencySource, Grunt, GruntConfig, GruntError, HostApi, HostRegistry,
-    TemplateSpec, WasiPolicy,
+    Dependency, DependencySource, Grunt, GruntConfig, GruntError, GruntErrorDisposition, HostApi,
+    HostRegistry, TemplateSpec, WasiPolicy,
 };
 
 mod demo_types;
@@ -238,39 +238,9 @@ async fn api_docs_cmd(config: GruntConfig<DemoHostState>) -> Result<ExitCode> {
 }
 
 fn print_error(err: GruntError) -> ExitCode {
-    match err {
-        GruntError::CompileError(report) => {
-            eprintln!("compile_error");
-            eprintln!("{}", report.to_json());
-        }
-        err @ GruntError::GuestError(_) => {
-            eprintln!("guest_error");
-            match err.as_guest_error::<String>() {
-                Some(Ok(value)) => eprintln!("{value}"),
-                Some(Err(decode_err)) => eprintln!("failed to decode guest error: {decode_err}"),
-                None => unreachable!(),
-            }
-        }
-        GruntError::Trap {
-            message,
-            captured_stderr,
-        } => {
-            eprintln!("trap");
-            eprintln!("{message}");
-            if !captured_stderr.is_empty() {
-                eprintln!("{captured_stderr}");
-            }
-        }
-        GruntError::Timeout => {
-            eprintln!("timeout");
-        }
-        GruntError::Internal(err) => {
-            eprintln!("internal_error");
-            eprintln!("{err:#}");
-        }
-        err => {
-            eprintln!("error: {err}");
-        }
+    eprintln!("{}", err.to_text());
+    match err.disposition() {
+        GruntErrorDisposition::ScriptFeedback => ExitCode::from(2),
+        GruntErrorDisposition::HostFatal => ExitCode::from(1),
     }
-    ExitCode::from(1)
 }
