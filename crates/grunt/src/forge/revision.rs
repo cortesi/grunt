@@ -10,11 +10,14 @@ use crate::config::{Config, DependencySource};
 use crate::error::Error;
 use crate::forge::template::generated_helpers;
 
+const TEMPLATE_BUILD_SCHEMA: &str = "template-build-schema-v2";
+
 /// Compute the deterministic template revision digest.
 pub fn compute<S>(config: &Config<S>, rustc_version: &str) -> Result<[u8; 32], Error> {
     let mut hasher = Sha256::new();
 
     feed_str(&mut hasher, env!("CARGO_PKG_VERSION"));
+    feed_str(&mut hasher, TEMPLATE_BUILD_SCHEMA);
     feed_str(&mut hasher, rustc_version);
 
     let mut deps: Vec<_> = config.template.dependencies.iter().collect();

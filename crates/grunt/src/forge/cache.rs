@@ -295,6 +295,35 @@ impl ArtifactCache {
         Ok((count, total))
     }
 
+    /// Return per-entry artifact sizes keyed by script cache key.
+    pub fn entry_sizes(&self) -> Result<Vec<([u8; 32], u64)>, Error> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .map_err(|err| Error::internal(format!("redb read txn failed: {err}")))?;
+        let sizes = read_txn
+            .open_table(SIZE_BY_KEY)
+            .map_err(|err| Error::internal(format!("open sizes table failed: {err}")))?;
+
+        let mut entries = Vec::new();
+        for row in sizes
+            .iter()
+            .map_err(|err| Error::internal(format!("iterate sizes failed: {err}")))?
+        {
+            let (key, size) =
+                row.map_err(|err| Error::internal(format!("size row error: {err}")))?;
+            let key_bytes = key.value();
+            if key_bytes.len() != 32 {
+                continue;
+            }
+            let mut key_arr = [0_u8; 32];
+            key_arr.copy_from_slice(key_bytes);
+            entries.push((key_arr, size.value()));
+        }
+        entries.sort_by_key(|(key, _)| *key);
+        Ok(entries)
+    }
+
     fn ensure_tables(&self) -> Result<(), Error> {
         let write_txn = self
             .db
@@ -479,6 +508,8 @@ mod tests {
             .expect("store");
         let value = cache.lookup(key).expect("lookup").expect("hit");
         assert_eq!(value.0, b"artifact");
+        let entries = cache.entry_sizes().expect("entry sizes");
+        assert_eq!(entries, vec![(key, 8)]);
     }
 
     #[test]

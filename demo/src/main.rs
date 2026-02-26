@@ -36,6 +36,8 @@ enum Commands {
         /// Path to a `.rs` script.
         script_file: PathBuf,
     },
+    /// Print cache totals and per-entry sizes.
+    Stats,
     /// Cache maintenance and inspection.
     Cache {
         #[command(subcommand)]
@@ -198,8 +200,49 @@ async fn cache_info(config: grunt::Config<DemoHostState>) -> Result<ExitCode> {
     let grunt = Grunt::new(config).await?;
     let (count, bytes) = grunt.cache_stats()?;
     println!("artifacts: {count}");
-    println!("bytes: {bytes}");
+    println!("bytes: {bytes} ({})", format_bytes(bytes));
     Ok(ExitCode::SUCCESS)
+}
+
+async fn stats_cmd(config: grunt::Config<DemoHostState>) -> Result<ExitCode> {
+    let grunt = Grunt::new(config).await?;
+    let (_, total_bytes) = grunt.cache_stats()?;
+    let entries = grunt.cache_entry_stats()?;
+
+    println!("cache_bytes: {total_bytes} ({})", format_bytes(total_bytes));
+    println!("entries: {}", entries.len());
+    for entry in entries {
+        println!(
+            "entry {} {} ({})",
+            entry.script_id,
+            entry.bytes,
+            format_bytes(entry.bytes)
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes == 0 {
+        return "0 B".to_owned();
+    }
+
+    let mut value = bytes;
+    let mut remainder = 0_u64;
+    let mut unit_index = 0_usize;
+    while value >= 1024 && unit_index + 1 < UNITS.len() {
+        remainder = value % 1024;
+        value /= 1024;
+        unit_index += 1;
+    }
+
+    if unit_index == 0 {
+        format!("{bytes} {}", UNITS[unit_index])
+    } else {
+        let tenths = (remainder * 10) / 1024;
+        format!("{value}.{tenths} {}", UNITS[unit_index])
+    }
 }
 
 async fn api_docs_cmd(config: grunt::Config<DemoHostState>) -> Result<ExitCode> {
@@ -224,6 +267,7 @@ async fn run_cli() -> Result<ExitCode> {
         Commands::Run { script_file } => {
             run_script(demo_config(cli.root_dir, cli.no_warmup), &script_file).await
         }
+        Commands::Stats => stats_cmd(demo_config(cli.root_dir, cli.no_warmup)).await,
         Commands::Cache {
             command: CacheCommand::Reset,
         } => reset_cache(demo_config(cli.root_dir, cli.no_warmup)).await,

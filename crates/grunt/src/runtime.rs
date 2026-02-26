@@ -95,6 +95,15 @@ impl Debug for ScriptId {
     }
 }
 
+/// Cache entry metadata for a compiled script artifact.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CacheEntryStat {
+    /// Script cache key.
+    pub script_id: ScriptId,
+    /// Artifact size in bytes.
+    pub bytes: u64,
+}
+
 /// Compiled script handle.
 pub struct CompiledScript<S: Send + Sync + 'static> {
     /// Script identity.
@@ -268,6 +277,18 @@ impl<S: Send + Sync + 'static> Grunt<S> {
     /// Return `(artifact_count, total_bytes)` for the on-disk artifact cache.
     pub fn cache_stats(&self) -> Result<(u64, u64), Error> {
         self.runtime.cache.stats()
+    }
+
+    /// Return per-entry size information for the on-disk artifact cache.
+    pub fn cache_entry_stats(&self) -> Result<Vec<CacheEntryStat>, Error> {
+        let entries = self.runtime.cache.entry_sizes()?;
+        Ok(entries
+            .into_iter()
+            .map(|(key, bytes)| CacheEntryStat {
+                script_id: ScriptId(key),
+                bytes,
+            })
+            .collect())
     }
 
     /// Generate API documentation for the script environment.

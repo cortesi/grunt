@@ -191,7 +191,7 @@ fn render_cargo_toml(spec: &TemplateSpec, grunt_guest_path: &Path) -> String {
         }
     }
 
-    out.push_str("\n[profile.dev]\nopt-level = 1\ndebug = 1\nlto = false\n");
+    out.push_str("\n[profile.dev]\nopt-level = 1\ndebug = 0\nlto = false\n");
     if spec.compile_policy.panic_abort {
         out.push_str("panic = \"abort\"\n");
     }

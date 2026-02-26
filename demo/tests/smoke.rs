@@ -95,6 +95,22 @@ fn cache_reset_creates_root() {
 }
 
 #[test]
+fn stats_reports_cache_totals_and_entries() {
+    let root = test_root("stats");
+
+    let (ok, output) = run_demo(&root, &["run", "demo/examples/success.rs"]);
+    assert!(ok, "output:\n{output}");
+
+    let (ok, output) = run_demo(&root, &["stats"]);
+    assert!(ok, "output:\n{output}");
+    assert!(output.contains("cache_bytes: "), "output:\n{output}");
+    assert!(output.contains(" ("), "output:\n{output}");
+    assert!(output.contains(')'), "output:\n{output}");
+    assert!(output.contains("entries: 1"), "output:\n{output}");
+    assert!(output.contains("entry "), "output:\n{output}");
+}
+
+#[test]
 fn api_docs_hides_doc_hidden_items() {
     let root = test_root("api_docs");
     let (ok, output) = run_demo(&root, &["api-docs"]);
