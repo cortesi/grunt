@@ -127,12 +127,20 @@ impl ArtifactCache {
         }
 
         let artifact_path = self.artifact_path(key);
-        let artifact_bytes = fs::read(&artifact_path).map_err(|err| {
-            Error::internal(format!(
-                "artifact file missing at {}: {err}",
-                artifact_path.display()
-            ))
-        })?;
+        let artifact_bytes = match fs::read(&artifact_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.remove_key(key)?;
+                info!(counter_increment = 1_u64, key = %hex::encode(key), "grunt.build.cache_misses_total");
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(Error::internal(format!(
+                    "failed to read artifact file {}: {err}",
+                    artifact_path.display()
+                )));
+            }
+        };
 
         self.touch_access(key, now)?;
         info!(counter_increment = 1_u64, key = %hex::encode(key), "grunt.build.cache_hits_total");

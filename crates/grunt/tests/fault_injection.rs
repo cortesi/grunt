@@ -79,6 +79,42 @@ fn execute() -> Result<(), String> {
 }
 
 #[tokio::test]
+async fn missing_artifact_file_rebuilds_instead_of_failing() {
+    let root = tempdir().expect("tempdir");
+    let grunt = Grunt::new(common::test_config(root.path().to_path_buf()))
+        .await
+        .expect("new grunt");
+
+    let source = common::script(
+        r#"
+#[grunt_guest::main]
+fn execute() -> Result<u32, String> {
+    Ok(42)
+}
+"#,
+    );
+    let first = grunt.prepare(source.clone()).await.expect("first prepare");
+    let script_hex = first.id.to_hex();
+    let artifact_path = root
+        .path()
+        .join("cache/artifacts")
+        .join(&script_hex[..2])
+        .join(format!("{script_hex}.wasm"));
+    assert!(
+        artifact_path.exists(),
+        "expected artifact at {}",
+        artifact_path.display()
+    );
+
+    fs::remove_file(&artifact_path).expect("remove artifact");
+    assert!(!artifact_path.exists(), "artifact should be removed");
+
+    let second = grunt.prepare(source).await.expect("second prepare");
+    assert_eq!(second.id, first.id);
+    assert!(artifact_path.exists(), "artifact should be rebuilt");
+}
+
+#[tokio::test]
 async fn stderr_truncates_to_64k() {
     let root = tempdir().expect("tempdir");
     let grunt = Grunt::new(common::test_config(root.path().to_path_buf()))
