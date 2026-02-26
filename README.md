@@ -126,32 +126,6 @@ Define host functions in the runtime with `register_host_fn!`, then call them fr
 See a full end-to-end example in
 [crates/grunt/tests/db_example.rs](./crates/grunt/tests/db_example.rs).
 
-## Running Tests
-
-```bash
-cargo nextest run
-```
-
-Or with `cargo test`:
-
-```bash
-cargo test
-```
-
-## Workspace Layout
-
-```text
-crates/grunt/               # runtime crate
-crates/grunt-guest/         # guest-side helpers and macros
-crates/grunt-guest-macros/  # proc-macros for guest entry and host declarations
-demo/                       # demo CLI and scripts
-docs/spec.md                # detailed architecture and behavior spec
-```
-
-## Current Status
-
-The project is under active development. API shape and internals may change.
-
 ## License
 
 MIT.
