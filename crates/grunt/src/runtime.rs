@@ -44,6 +44,7 @@ struct RuntimeState<S: Send + Sync + 'static> {
     config: Arc<GruntConfig<S>>,
     revision: [u8; 32],
     revision_hex: String,
+    auto_host_declarations: String,
     build_target_dir: PathBuf,
     toolchain: ToolchainInfo,
     pool: WorkspacePoolState,
@@ -224,11 +225,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             config.cache_ttl,
         )?);
 
-        let mut host_registry = HostRegistry::new();
-        config
-            .host
-            .register(&mut host_registry)
-            .map_err(|err| GruntError::internal(format!("host registration failed: {err}")))?;
+        let (host_registry, auto_host_declarations) = build_host_registry(&config)?;
 
         let engine = Arc::new(EngineRuntime::new(&config.root_dir, config.epoch_interval)?);
         let linker = Arc::new(crate::vault::execute::build_linker(&engine)?);
@@ -238,6 +235,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
             config: config.clone(),
             revision,
             revision_hex,
+            auto_host_declarations,
             build_target_dir,
             toolchain,
             pool,
@@ -257,8 +255,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         };
 
         if !grunt.runtime.config.skip_warmup {
-            let warmup =
-                "use prelude::*;\n\n#[main]\nfn execute() -> Result<(), String> { Ok(()) }\n";
+            let warmup = "#[main]\nfn execute() -> Result<(), String> { Ok(()) }\n";
             let _ = grunt.prepare(warmup).await?;
         }
 
@@ -338,6 +335,7 @@ impl<S: Send + Sync + 'static> Grunt<S> {
         source: impl Into<String>,
     ) -> Result<CompiledScript<S>, GruntError> {
         let source = source.into();
+        let source = inject_script_prelude(&source, &self.runtime.auto_host_declarations);
         let build_start = Instant::now();
         validate::validate_source(&source, &self.runtime.config.template.compile_policy)?;
 
@@ -655,9 +653,7 @@ fn resolve_template_dependencies(
 }
 
 fn script_contract() -> &'static str {
-    r#"use prelude::*;
-
-// Required entrypoint:
+    r#"// Required entrypoint:
 #[main]
 fn execute(req: Req) -> Result<Res, Err> {
     // ...
@@ -672,8 +668,72 @@ fn execute(req: Req) -> Result<Res, Err> {
 // - Function name must be `execute`.
 // - `execute` accepts at most one argument.
 // - Argument, `Ok`, and `Err` types must serialize via serde.
-// - Declare direct host calls with `declare_host_fns!` when needed.
+// - Grunt auto-injects `use prelude::*;`.
+// - Grunt auto-injects `declare_host_fns! { ... }` from HostApi::api_docs(), excluding
+//   declarations marked with `#[doc(hidden)]`.
 // - Add `#[doc(hidden)]` to helper items or host declarations to hide internals from docs."#
+}
+
+fn build_host_registry<S: Send + Sync + 'static>(
+    config: &GruntConfig<S>,
+) -> Result<(HostRegistry<S>, String), GruntError> {
+    let mut host_registry = HostRegistry::new();
+    config
+        .host
+        .register(&mut host_registry)
+        .map_err(|err| GruntError::internal(format!("host registration failed: {err}")))?;
+    let auto_host_declarations = config
+        .host
+        .api_docs()
+        .as_deref()
+        .map(crate::apidocs::normalize_host_functions)
+        .transpose()
+        .map_err(|err| GruntError::internal(format!("invalid host api_docs(): {err}")))?
+        .map(|docs| host_signature_lines(&docs))
+        .unwrap_or_default();
+    Ok((host_registry, auto_host_declarations))
+}
+
+fn inject_script_prelude(source: &str, host_declarations: &str) -> String {
+    let needs_prelude_use = !source.contains("use prelude::*;");
+    let has_host_declarations = source.contains("declare_host_fns!");
+    let should_inject_host = !host_declarations.trim().is_empty() && !has_host_declarations;
+
+    if !needs_prelude_use && !should_inject_host {
+        return source.to_owned();
+    }
+
+    let mut out = String::new();
+    if needs_prelude_use {
+        out.push_str("use prelude::*;\n\n");
+    }
+
+    if should_inject_host {
+        out.push_str("declare_host_fns! {\n");
+        for line in host_declarations.lines() {
+            if line.trim().is_empty() {
+                out.push('\n');
+                continue;
+            }
+            out.push_str("    ");
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("}\n\n");
+    }
+
+    out.push_str(source);
+    out
+}
+
+fn host_signature_lines(declarations: &str) -> String {
+    declarations
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("///") && !line.starts_with("#["))
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn render_template_script_surface(template_dir: &Path) -> Result<Option<String>, GruntError> {
@@ -761,7 +821,7 @@ fn cleanup_stale_revisions<S: Send + Sync + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::ScriptId;
+    use super::{ScriptId, host_signature_lines, inject_script_prelude};
 
     #[test]
     fn script_id_formats() {
@@ -771,5 +831,46 @@ mod tests {
             "abababababababababababababababababababababababababababababababab"
         );
         assert_eq!(format!("{id:?}"), "abababab");
+    }
+
+    #[test]
+    fn inject_script_prelude_adds_prelude_and_host_declarations() {
+        let source = "#[main]\nfn execute() -> Result<(), String> { Ok(()) }\n";
+        let host_decls = "fn ping() -> Result<(), String>;";
+        let injected = inject_script_prelude(source, host_decls);
+
+        assert!(injected.contains("use prelude::*;"));
+        assert!(injected.contains("declare_host_fns! {"));
+        assert!(injected.contains("fn ping() -> Result<(), String>;"));
+        assert!(injected.contains("#[main]"));
+    }
+
+    #[test]
+    fn inject_script_prelude_skips_host_injection_when_already_declared() {
+        let source =
+            "declare_host_fns! { fn ping() -> Result<(), String>; }\n#[main]\nfn execute() {}\n";
+        let host_decls = "fn ping() -> Result<(), String>;";
+        let injected = inject_script_prelude(source, host_decls);
+
+        assert_eq!(injected.matches("declare_host_fns!").count(), 1);
+    }
+
+    #[test]
+    fn inject_script_prelude_noop_when_source_has_required_boilerplate() {
+        let source = "use prelude::*;\n\ndeclare_host_fns! { fn ping() -> Result<(), String>; }\n";
+        let host_decls = "fn ping() -> Result<(), String>;";
+        let injected = inject_script_prelude(source, host_decls);
+
+        assert_eq!(injected, source);
+    }
+
+    #[test]
+    fn host_signature_lines_removes_docs_and_attributes() {
+        let declarations = "/// ping\nfn ping() -> Result<(), String>;\n\n#[doc(hidden)]\nfn hidden() -> Result<(), String>;";
+        let signatures = host_signature_lines(declarations);
+        assert_eq!(
+            signatures,
+            "fn ping() -> Result<(), String>;\nfn hidden() -> Result<(), String>;"
+        );
     }
 }
