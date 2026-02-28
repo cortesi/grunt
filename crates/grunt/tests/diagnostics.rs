@@ -2,9 +2,8 @@
 
 mod common;
 
-use tempfile::tempdir;
-
 use grunt::{CompileReport, Error, Grunt};
+use tempfile::tempdir;
 
 async fn compile_error_report(source: String) -> CompileReport {
     let root = tempdir().expect("tempdir");

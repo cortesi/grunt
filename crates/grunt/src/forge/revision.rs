@@ -1,14 +1,18 @@
 //! Template revision hashing.
 
-use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use sha2::{Digest, Sha256};
 
-use crate::config::{Config, DependencySource};
-use crate::error::Error;
-use crate::forge::template::generated_helpers;
+use crate::{
+    config::{Config, DependencySource},
+    error::Error,
+    forge::template::generated_helpers,
+};
 
 const TEMPLATE_BUILD_SCHEMA: &str = "template-build-schema-v2";
 
@@ -138,11 +142,10 @@ fn collect_files(
 
 #[cfg(test)]
 mod tests {
+    use super::compute;
     use crate::config::{
         CompilePolicy, Config, Dependency, DependencySource, TemplateHelper, TemplateSpec,
     };
-
-    use super::compute;
 
     fn config() -> Config<()> {
         Config::new(

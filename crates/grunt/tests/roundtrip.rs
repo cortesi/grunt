@@ -2,9 +2,8 @@
 
 mod common;
 
-use tempfile::tempdir;
-
 use grunt::Grunt;
+use tempfile::tempdir;
 
 #[tokio::test]
 async fn guest_main_roundtrip() {

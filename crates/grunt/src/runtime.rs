@@ -1,29 +1,33 @@
 //! Main Grunt runtime type.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::{Debug, Display, Formatter};
-use std::fs::{self, File, OpenOptions};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Instant;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt::{Debug, Display, Formatter},
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
-use tokio::process::Command;
-use tokio::time::{Duration, MissedTickBehavior};
+use tokio::{
+    process::Command,
+    time::{Duration, MissedTickBehavior},
+};
 
-use crate::config::{Config, ExecuteLimits, WorkspaceMode};
-use crate::error::{Diagnostic, Error, ToolchainInfo};
-use crate::forge::cache::ArtifactCache;
-use crate::forge::compile::compile_workspace;
-use crate::forge::pool::{FixedWorkspacePool, OwnedSlot, SharedSource};
-use crate::forge::revision;
-use crate::forge::template;
-use crate::forge::validate;
-use crate::host::HostRegistry;
-use crate::vault::cache::ComponentCache;
-use crate::vault::engine::EngineRuntime;
-use crate::vault::execute::execute_component;
+use crate::{
+    config::{Config, ExecuteLimits, WorkspaceMode},
+    error::{Diagnostic, Error, ToolchainInfo},
+    forge::{
+        cache::ArtifactCache,
+        compile::compile_workspace,
+        pool::{FixedWorkspacePool, OwnedSlot, SharedSource},
+        revision, template, validate,
+    },
+    host::HostRegistry,
+    vault::{cache::ComponentCache, engine::EngineRuntime, execute::execute_component},
+};
 
 #[derive(Debug, Clone)]
 enum WorkspacePoolState {
@@ -763,17 +767,8 @@ fn is_script_source_file(file: &str) -> bool {
 }
 
 fn render_template_script_surface(template_dir: &Path) -> Result<Option<String>, Error> {
-    let target = template_dir.to_string_lossy().into_owned();
-    let ruskel = libruskel::Ruskel::new()
-        .with_offline(true)
-        .with_silent(true)
-        .with_frontmatter(false);
-    let rendered = ruskel
-        .render(&target, false, false, Vec::new(), false)
-        .map_err(|err| Error::internal(format!("failed to render ruskel helper docs: {err}")))?;
-
-    crate::apidocs::unified_script_surface_from_ruskel(&rendered)
-        .map_err(|err| Error::internal(format!("failed to parse ruskel output: {err}")))
+    crate::apidocs::render_script_surface_from_package_dir(template_dir)
+        .map_err(|err| Error::internal(format!("failed to render ruskel helper docs: {err}")))
 }
 
 fn compute_cache_key(source: &str, revision: [u8; 32]) -> [u8; 32] {
@@ -845,9 +840,8 @@ fn cleanup_stale_revisions<S: Send + Sync + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use crate::error::{Diagnostic, DiagnosticLevel, DiagnosticSpan};
-
     use super::{ScriptId, filter_script_warning_diagnostics, inject_script_prelude};
+    use crate::error::{Diagnostic, DiagnosticLevel, DiagnosticSpan};
 
     #[test]
     fn script_id_formats() {

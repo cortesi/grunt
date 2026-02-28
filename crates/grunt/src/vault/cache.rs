@@ -3,11 +3,12 @@
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
-use wasmtime::Engine;
-use wasmtime::component::{Component, InstancePre, Linker};
+use wasmtime::{
+    Engine,
+    component::{Component, InstancePre, Linker},
+};
 
-use crate::error::Error;
-use crate::vault::store::StoreData;
+use crate::{error::Error, vault::store::StoreData};
 
 /// Shared in-memory component cache.
 #[derive(Clone)]

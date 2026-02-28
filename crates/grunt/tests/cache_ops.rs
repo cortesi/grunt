@@ -4,9 +4,8 @@ mod common;
 
 use std::fs;
 
-use tempfile::tempdir;
-
 use grunt::Grunt;
+use tempfile::tempdir;
 
 #[tokio::test]
 async fn wasmtime_cache_directory_populates_across_instances() {

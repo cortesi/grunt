@@ -4,9 +4,8 @@ mod common;
 
 use std::sync::Arc;
 
-use tempfile::tempdir;
-
 use grunt::Grunt;
+use tempfile::tempdir;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn prepare_many_scripts_concurrently() {

@@ -1,9 +1,10 @@
 //! API documentation generation.
 
+use std::{fs, path::Path, process::Command};
+
 use proc_macro2::Span;
 use quote::quote;
-use syn::spanned::Spanned;
-use syn::{Attribute, Meta, Visibility};
+use syn::{Attribute, Meta, Visibility, spanned::Spanned};
 
 /// Documentation for a single template dependency.
 #[derive(Debug, Clone)]
@@ -75,6 +76,102 @@ impl ApiDocs {
 
         out
     }
+}
+
+/// Script-surface extraction errors.
+#[derive(Debug, thiserror::Error)]
+pub enum ScriptSurfaceError {
+    /// Failed to create or write temporary package files.
+    #[error("failed to prepare temporary package: {0}")]
+    TempPackage(String),
+    /// Failed to launch ruskel.
+    #[error("failed to run ruskel: {0}")]
+    RuskelLaunch(String),
+    /// Ruskel returned a non-zero exit status.
+    #[error("ruskel failed: {0}")]
+    RuskelFailed(String),
+    /// Ruskel output could not be decoded as UTF-8.
+    #[error("ruskel output was not utf-8: {0}")]
+    Utf8(String),
+    /// Failed to parse Ruskel output.
+    #[error("failed to parse ruskel output: {0}")]
+    Parse(String),
+}
+
+/// Render one unified script surface by running Ruskel over a generated prelude package.
+pub fn render_script_surface_from_prelude_source(
+    prelude_source: &str,
+) -> Result<Option<String>, ScriptSurfaceError> {
+    let temp_dir = tempfile::tempdir()
+        .map_err(|error| ScriptSurfaceError::TempPackage(format!("create temp dir: {error}")))?;
+    write_prelude_package(temp_dir.path(), prelude_source)?;
+    render_script_surface_from_package_dir(temp_dir.path())
+}
+
+/// Render one unified script surface by running Ruskel over an existing package directory.
+pub fn render_script_surface_from_package_dir(
+    package_dir: &Path,
+) -> Result<Option<String>, ScriptSurfaceError> {
+    let rendered = run_ruskel(package_dir)?;
+    unified_script_surface_from_ruskel(&rendered)
+        .map_err(|error| ScriptSurfaceError::Parse(error.to_string()))
+}
+
+/// Write one generated package used for Ruskel extraction.
+fn write_prelude_package(
+    package_dir: &Path,
+    prelude_source: &str,
+) -> Result<(), ScriptSurfaceError> {
+    fs::create_dir_all(package_dir.join("src"))
+        .map_err(|error| ScriptSurfaceError::TempPackage(format!("create src dir: {error}")))?;
+    fs::write(package_dir.join("Cargo.toml"), generated_manifest())
+        .map_err(|error| ScriptSurfaceError::TempPackage(format!("write Cargo.toml: {error}")))?;
+    fs::write(package_dir.join("src/lib.rs"), generated_lib_rs())
+        .map_err(|error| ScriptSurfaceError::TempPackage(format!("write src/lib.rs: {error}")))?;
+    fs::write(package_dir.join("src/prelude.rs"), prelude_source).map_err(|error| {
+        ScriptSurfaceError::TempPackage(format!("write src/prelude.rs: {error}"))
+    })?;
+    Ok(())
+}
+
+/// Return generated `Cargo.toml` content for temporary prelude packages.
+fn generated_manifest() -> &'static str {
+    r#"[package]
+name = "grunt_surface"
+version = "0.0.0"
+edition = "2024"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+"#
+}
+
+/// Return generated `src/lib.rs` content for temporary prelude packages.
+fn generated_lib_rs() -> &'static str {
+    "pub mod prelude;\npub use prelude::*;\n"
+}
+
+/// Run Ruskel and return raw skeleton output.
+fn run_ruskel(package_dir: &Path) -> Result<String, ScriptSurfaceError> {
+    let output = Command::new("ruskel")
+        .arg("--offline")
+        .arg("--no-frontmatter")
+        .arg("--color")
+        .arg("never")
+        .arg(package_dir)
+        .output()
+        .map_err(|error| ScriptSurfaceError::RuskelLaunch(error.to_string()))?;
+
+    if !output.status.success() {
+        return Err(ScriptSurfaceError::RuskelFailed(
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        ));
+    }
+
+    String::from_utf8(output.stdout).map_err(|error| ScriptSurfaceError::Utf8(error.to_string()))
 }
 
 /// Extract a single script-facing API surface from Ruskel output.
@@ -375,5 +472,23 @@ mod tests {
         assert!(unified.contains("pub struct DemoRequest"));
         assert!(!unified.contains("derive"));
         assert!(!unified.contains("serde"));
+    }
+
+    #[test]
+    fn render_surface_from_prelude_source_strips_function_bodies() {
+        let source = r#"
+pub struct Demo {
+    pub id: i64,
+}
+
+pub fn helper(value: i64) -> i64 {
+    value + 1
+}
+"#;
+        let surface = render_script_surface_from_prelude_source(source)
+            .expect("surface")
+            .expect("some");
+        assert!(surface.contains("pub fn helper(value: i64) -> i64 {}"));
+        assert!(!surface.contains("value + 1"));
     }
 }

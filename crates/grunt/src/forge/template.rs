@@ -1,12 +1,16 @@
 //! Template workspace generation.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-use crate::config::{DependencySource, TemplateSpec};
-use crate::error::Error;
+use crate::{
+    config::{DependencySource, TemplateSpec},
+    error::Error,
+};
 
 /// Internal WIT world used by Grunt.
 pub const GRUNT_RUNTIME_WIT: &str = include_str!("../../wit/grunt-runtime.wit");
@@ -264,14 +268,12 @@ fn generate_lockfile(dest_dir: &Path) -> Result<(), Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-    use std::path::Path;
+    use std::{fs, path::Path};
 
     use tempfile::tempdir;
 
-    use crate::config::{CompilePolicy, Dependency, DependencySource, TemplateSpec};
-
     use super::{generate_template, generated_helpers, normalized_helper_label};
+    use crate::config::{CompilePolicy, Dependency, DependencySource, TemplateSpec};
 
     #[test]
     fn writes_expected_files() {

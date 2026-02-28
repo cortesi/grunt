@@ -9,7 +9,10 @@ pub(crate) mod host;
 pub(crate) mod runtime;
 pub(crate) mod vault;
 
-pub use apidocs::{ApiDocs, DependencyDoc};
+pub use apidocs::{
+    ApiDocs, DependencyDoc, ScriptSurfaceError, render_script_surface_from_package_dir,
+    render_script_surface_from_prelude_source,
+};
 pub use config::{
     CompilePolicy, Config, ConfigBuilder, Dependency, DependencySource, ExecuteLimits,
     TemplateHelper, TemplateSpec, WasiPolicy, WorkspaceMode,

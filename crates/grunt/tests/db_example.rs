@@ -2,13 +2,11 @@
 
 mod common;
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
-use tempfile::tempdir;
+use std::{collections::HashMap, sync::Arc};
 
 use grunt::{Dependency, DependencySource, Grunt, HostApi, HostRegistry};
 use serde::{Deserialize, Serialize};
+use tempfile::tempdir;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct User {

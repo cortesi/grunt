@@ -1,10 +1,6 @@
 //! Host function registry and integration trait.
 
-use std::collections::HashMap;
-use std::future::Future;
-use std::marker::PhantomData;
-use std::pin::Pin;
-use std::sync::Arc;
+use std::{collections::HashMap, future::Future, marker::PhantomData, pin::Pin, sync::Arc};
 
 use syn::{Expr, Lit, Meta};
 use tokio::sync::Mutex;

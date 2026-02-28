@@ -2,8 +2,7 @@
 #![allow(dead_code)]
 #![allow(missing_docs)]
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use grunt::{Config, HostApi, TemplateSpec, WasiPolicy};
 

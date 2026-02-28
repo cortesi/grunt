@@ -5,8 +5,7 @@ use std::collections::BTreeSet;
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use syn::visit::Visit;
 
-use crate::config::CompilePolicy;
-use crate::error::Error;
+use crate::{config::CompilePolicy, error::Error};
 
 /// Validate source according to compile policy.
 pub fn validate_source(source: &str, policy: &CompilePolicy) -> Result<(), Error> {
@@ -121,9 +120,8 @@ fn scan_group(
 
 #[cfg(test)]
 mod tests {
-    use crate::config::CompilePolicy;
-
     use super::validate_source;
+    use crate::config::CompilePolicy;
 
     #[test]
     fn rejects_external_mod() {

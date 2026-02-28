@@ -1,7 +1,9 @@
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::parse::{Parse, ParseStream};
-use syn::{Error, FnArg, Pat, ReturnType, Signature, Token, Type};
+use syn::{
+    Error, FnArg, Pat, ReturnType, Signature, Token, Type,
+    parse::{Parse, ParseStream},
+};
 
 pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let declarations: HostDecls = syn::parse2(input)?;
@@ -69,7 +71,7 @@ fn expand_decl(sig: &Signature) -> syn::Result<TokenStream> {
             let __payload = grunt_guest::codex::encode(&(#(#arg_idents,)*))
                 .expect("failed to encode host call payload");
 
-            let __result = __grunt_bindings::grunt::runtime::host::call(
+            let __result = crate::script::__grunt_bindings::grunt::runtime::host::call(
                 #call_name,
                 &__payload,
             );

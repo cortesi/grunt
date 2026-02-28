@@ -1,12 +1,15 @@
 //! Wasmtime engine lifecycle.
 
-use std::fs;
-use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use wasmtime::{Cache, CacheConfig, Config, Engine};
 
@@ -118,8 +121,7 @@ impl Drop for EngineRuntime {
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
-    use std::time::Duration;
+    use std::{thread, time::Duration};
 
     use tempfile::tempdir;
 

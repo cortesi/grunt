@@ -1,15 +1,15 @@
 //! Cargo build execution.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 use tokio::process::Command;
-use wasmtime::Engine;
-use wasmtime::component::Component;
+use wasmtime::{Engine, component::Component};
 
-use crate::config::CompilePolicy;
-use crate::error::{Diagnostic, Error, ToolchainInfo};
-use crate::forge::diag;
+use crate::{
+    config::CompilePolicy,
+    error::{Diagnostic, Error, ToolchainInfo},
+    forge::diag,
+};
 
 /// Successful compile output.
 #[derive(Debug, Clone)]

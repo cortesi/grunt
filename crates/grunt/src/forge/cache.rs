@@ -1,9 +1,11 @@
 //! Artifact cache persistence.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use tracing::info;
@@ -502,9 +504,8 @@ fn now_unix_secs() -> u64 {
 mod tests {
     use tempfile::tempdir;
 
-    use crate::error::Diagnostic;
-
     use super::ArtifactCache;
+    use crate::error::Diagnostic;
 
     #[test]
     fn store_and_lookup_roundtrip() {

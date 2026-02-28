@@ -1,10 +1,10 @@
 //! rustc diagnostic parsing.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
-use cargo_metadata::diagnostic::DiagnosticLevel as CargoDiagnosticLevel;
-use cargo_metadata::{CompilerMessage, Message};
+use cargo_metadata::{
+    CompilerMessage, Message, diagnostic::DiagnosticLevel as CargoDiagnosticLevel,
+};
 
 use crate::error::{
     CodeFrame, CompileReport, Diagnostic, DiagnosticLevel, DiagnosticSpan, DiagnosticSummary,
@@ -234,9 +234,8 @@ fn parse_fallback_lines(
 mod tests {
     use std::collections::BTreeMap;
 
-    use crate::error::ToolchainInfo;
-
     use super::parse;
+    use crate::error::ToolchainInfo;
 
     #[test]
     fn parses_known_error_payload() {

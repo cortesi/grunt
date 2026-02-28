@@ -2,9 +2,8 @@
 
 mod common;
 
-use tempfile::tempdir;
-
 use grunt::{Grunt, HostApi, HostRegistry};
+use tempfile::tempdir;
 
 #[derive(Debug, Default)]
 struct HostState {

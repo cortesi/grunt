@@ -4,9 +4,8 @@ mod common;
 
 use std::fs;
 
-use tempfile::tempdir;
-
 use grunt::{Error, Grunt};
+use tempfile::tempdir;
 
 #[tokio::test]
 async fn cancel_prepare_leaves_no_tmp_artifacts() {

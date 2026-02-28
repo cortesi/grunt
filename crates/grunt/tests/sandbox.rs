@@ -4,9 +4,8 @@ mod common;
 
 use std::time::Duration;
 
-use tempfile::tempdir;
-
 use grunt::{Error, Grunt};
+use tempfile::tempdir;
 
 async fn run_script(
     source: String,

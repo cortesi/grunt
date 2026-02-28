@@ -48,7 +48,8 @@ For the full design, see [docs/spec.md](./docs/spec.md).
 - Rust toolchain with Cargo.
 - `wasm32-wasip2` target installed:
 
-```bash
+<!-- snips: docs/examples/readme_commands.sh#rustup_target -->
+```shell
 rustup target add wasm32-wasip2
 ```
 
@@ -56,20 +57,23 @@ rustup target add wasm32-wasip2
 
 From the repository root:
 
-```bash
+<!-- snips: docs/examples/readme_commands.sh#demo_run -->
+```shell
 cargo run -p demo -- run demo/examples/success.rs
 ```
 
 Try failure paths:
 
-```bash
+<!-- snips: docs/examples/readme_commands.sh#failure_paths -->
+```shell
 cargo run -p demo -- run demo/examples/compile_error.rs
 cargo run -p demo -- run demo/examples/trap.rs
 ```
 
 Inspect or reset demo cache:
 
-```bash
+<!-- snips: docs/examples/readme_commands.sh#cache_commands -->
+```shell
 cargo run -p demo -- cache info
 cargo run -p demo -- cache reset
 ```
@@ -82,15 +86,16 @@ Notes:
 
 ## Library Quick Start
 
+<!-- snips: crates/grunt/examples/library_quick_start.rs#library_quick_start -->
 ```rust
 use std::path::PathBuf;
 use std::time::Duration;
 
-use grunt::{Grunt, GruntConfig, TemplateSpec, WasiPolicy};
+use grunt::{Config, Grunt, TemplateSpec, WasiPolicy};
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let mut config = GruntConfig::new(
+async fn main() -> Result<(), grunt::Error> {
+    let mut config = Config::new(
         PathBuf::from("./grunt_data"),
         TemplateSpec::default(),
         Box::new(()),
@@ -129,4 +134,3 @@ See a full end-to-end example in
 ## License
 
 MIT.
-

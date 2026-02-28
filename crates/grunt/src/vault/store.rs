@@ -1,17 +1,14 @@
 //! Per-call store construction and limits.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use tokio::sync::Mutex;
-use wasmtime::component::ResourceTable;
-use wasmtime::{Engine, ResourceLimiter, Store};
-use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
-use wasmtime_wasi::{DirPerms, FilePerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
+use wasmtime::{Engine, ResourceLimiter, Store, component::ResourceTable};
+use wasmtime_wasi::{
+    DirPerms, FilePerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView, p2::pipe::MemoryOutputPipe,
+};
 
-use crate::config::WasiPolicy;
-use crate::error::Error;
-use crate::host::HostRegistry;
+use crate::{config::WasiPolicy, error::Error, host::HostRegistry};
 
 /// Resource limiter implementation.
 #[derive(Debug, Clone)]

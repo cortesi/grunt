@@ -1,8 +1,6 @@
 //! Configuration types for Grunt.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use crate::host::HostApi;
 

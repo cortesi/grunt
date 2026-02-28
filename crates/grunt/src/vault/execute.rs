@@ -1,21 +1,25 @@
 //! Execution flow for prepared scripts.
 
-use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use wasmtime::component::Linker;
-use wasmtime::{StoreContextMut, Trap};
+use wasmtime::{StoreContextMut, Trap, component::Linker};
 use wasmtime_wasi::p2::add_to_linker_async;
 
-use crate::codex;
-use crate::config::WasiPolicy;
-use crate::error::Error;
-use crate::forge::cache::ArtifactCache;
-use crate::host::HostRegistry;
-use crate::vault::cache::ComponentCache;
-use crate::vault::engine::EngineRuntime;
-use crate::vault::store::{StoreData, build_store};
+use crate::{
+    codex,
+    config::WasiPolicy,
+    error::Error,
+    forge::cache::ArtifactCache,
+    host::HostRegistry,
+    vault::{
+        cache::ComponentCache,
+        engine::EngineRuntime,
+        store::{StoreData, build_store},
+    },
+};
 
 fn is_timeout_trap(err: &wasmtime::Error) -> bool {
     err.chain().any(|cause| {

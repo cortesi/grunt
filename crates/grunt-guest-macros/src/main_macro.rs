@@ -1,7 +1,6 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::Ident;
-use syn::{Error, FnArg, GenericArgument, ItemFn, ReturnType, Type, parse2};
+use syn::{Error, FnArg, GenericArgument, Ident, ItemFn, ReturnType, Type, parse2};
 
 pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let mut function: ItemFn = parse2(input)?;
@@ -58,7 +57,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
 
         use grunt_guest::wit_bindgen as wit_bindgen;
 
-        mod __grunt_bindings {
+        pub(crate) mod __grunt_bindings {
             grunt_guest::wit_bindgen::generate!({
                 path: "wit",
                 world: "script",
