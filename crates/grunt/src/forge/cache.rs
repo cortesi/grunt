@@ -35,7 +35,7 @@ impl ArtifactCache {
         fs::create_dir_all(&artifacts_dir)
             .map_err(|err| Error::internal(format!("failed to create artifacts dir: {err}")))?;
 
-        cleanup_tmp_files(&artifacts_dir)?;
+        cleanup_tmp_files(&artifacts_dir);
 
         let db_path = cache_root.join("index.redb");
         let db = if db_path.exists() {
@@ -455,44 +455,32 @@ impl ArtifactCache {
     }
 }
 
-fn cleanup_tmp_files(root: &Path) -> Result<(), Error> {
+fn cleanup_tmp_files(root: &Path) {
     if !root.exists() {
-        return Ok(());
+        return;
     }
 
-    for entry in walk(root)? {
-        if entry
-            .extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|ext| ext == "tmp")
-        {
-            let _ = fs::remove_file(entry);
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+
+        let Ok(sub_entries) = fs::read_dir(entry.path()) else {
+            continue;
+        };
+
+        for sub_entry in sub_entries.flatten() {
+            let path = sub_entry.path();
+            if path.extension().is_some_and(|ext| ext == "tmp") {
+                let _ = fs::remove_file(path);
+            }
         }
     }
-    Ok(())
 }
-
-fn walk(root: &Path) -> Result<Vec<PathBuf>, Error> {
-    let mut out = Vec::new();
-    if !root.exists() {
-        return Ok(out);
-    }
-
-    for entry in
-        fs::read_dir(root).map_err(|err| Error::internal(format!("walk read_dir failed: {err}")))?
-    {
-        let entry = entry.map_err(|err| Error::internal(format!("walk entry failed: {err}")))?;
-        let path = entry.path();
-        if path.is_dir() {
-            out.extend(walk(&path)?);
-        } else {
-            out.push(path);
-        }
-    }
-
-    Ok(out)
-}
-
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
